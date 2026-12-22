@@ -9,7 +9,7 @@ import qupath.lib.analysis.algorithms.EstimateStainVectors
 import qupath.lib.color.StainVector
 import qupath.lib.color.ColorDeconvolutionStains
 
-def RUTA_MODELO = 'C:/Users/Grupo Inmuno Cibo/OneDrive/Escritorio/QuPath-v0.7.0-Windows/CQuPathmodels/dsb2018_heavy_augment.pb'
+def RUTA_MODELO = 'PON_AQUI_TU_RUTA/dsb2018_heavy_augment.pb'
 
 def PRESET = 'CD25'
 def PRESETS = [
