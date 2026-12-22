@@ -1,141 +1,159 @@
-# MV13_5P Transferible · Clasificación celular y positividad en IHC (H-DAB) con QuPath + Python
+# MV13_5P Transferible · Cell classification and DAB positivity in IHC (H-DAB) with QuPath + Python
 
-Pipeline para imágenes de inmunohistoquímica (hematoxilina-DAB) de cáncer de mama que:
+Pipeline for hematoxylin-DAB immunohistochemistry images of breast cancer that:
 
-1. estandariza la escala de las imágenes y normaliza el color (Macenko) de los marcadores inmunes,
-2. detecta núcleos con StarDist en QuPath,
-3. clasifica cada célula como **Tumor**, **Estroma**, **Infiltrante** o **Incierto** con un modelo entrenado en CD16 (y lo transfiere a marcadores nuevos sin dibujar ROIs),
-4. mide la positividad DAB por clase celular y exporta los conteos por imagen.
+1. standardizes the pixel scale of the images and normalizes the color (Macenko) of immune markers,
+2. detects nuclei with StarDist in QuPath,
+3. classifies every cell as **Tumor**, **Stroma**, **Infiltrating** or **Uncertain** with a model trained on CD16, and transfers that model to new markers without drawing ROIs,
+4. measures DAB positivity per cell class and exports the counts per image.
 
-Probado con **QuPath 0.7.0** en Windows.
+Tested with **QuPath 0.7.0** on Windows.
+
+> Script names, parameters, console messages and output column names are in Spanish (e.g. *Tumor / Estroma / Infiltrante / Incierto*).
 
 ---
 
-## Contenido
+## Contents
 
-| Script | Dónde se corre | Qué hace |
+| Script | Runs in | What it does |
 |---|---|---|
-| `000_estandarizar_tamano.py` | Python | Crea `Output_<MARCADOR>_Ajustada` con todas las imágenes a la misma escala de píxel que CD16; normaliza con Macenko solo los marcadores inmunes; imprime los vectores de tinción para los presets del 00 y del 06 |
-| `00_deteccion_celular_v11.groovy` | QuPath | Detección de núcleos con StarDist (dsb2018) y deconvolución H-DAB según el `PRESET` del marcador |
-| `1A_Marcar_Artefactos.groovy` | QuPath | (Opcional) Marca pliegues y artefactos de tejido como anotaciones de clase "Artefacto" |
-| `2A_Eliminar_Celulas_en_Artefactos.groovy` | QuPath | (Opcional) Borra las células dentro de las anotaciones "Artefacto" que dejaste tras revisarlas |
-| `01_qupath_extraer_celulas.groovy` | QuPath | Exporta las medidas de cada célula (y la imagen de contexto) a `export_celulas/` |
-| `02_construir_features.py` | Python | Construye las variables de célula, vecindario, arquitectura de nido y píxel → `tabla_features.parquet` |
-| `03_entrenar_modelo.py` | Python | Entrena el modelo Tumor/Estroma/Infiltrante (solo para la cohorte de entrenamiento, CD16) |
-| `04_inferir_lote.py` | Python | Aplica el modelo a todas las imágenes de una tabla → `predicciones/` |
-| `04m_aplicar_marcador.py` | Python | Aplica el modelo de CD16 a un **marcador nuevo** (alineación, control de calidad, autoadaptación) → `predicciones/` |
-| `05_qupath_reimportar.groovy` | QuPath | Importa las predicciones a QuPath y colorea cada célula por su clase |
-| `06_positividad_1.groovy` | QuPath | Positividad DAB por célula y por clase (inmunes: positiva/negativa; moleculares: 0/1+/2+/3+ con calibración por control negativo) |
-| `07_exportar_positividad.groovy` | QuPath | Exporta los conteos por imagen a `positividad_<MARCADOR>_por_imagen.csv` |
+| `000_estandarizar_tamano.py` | Python | Creates `Output_<MARKER>_Ajustada` with every image at the same pixel scale as CD16; applies Macenko normalization to immune markers only; prints the stain vectors to paste into the presets of 00 and 06 |
+| `00_deteccion_celular_v11.groovy` | QuPath | Nucleus detection with StarDist (dsb2018) and H-DAB color deconvolution according to the marker `PRESET` |
+| `1A_Marcar_Artefactos.groovy` | QuPath | (Optional) Marks tissue folds and artifacts as annotations of class "Artefacto" |
+| `2A_Eliminar_Celulas_en_Artefactos.groovy` | QuPath | (Optional) Deletes the cells inside the "Artefacto" annotations kept after manual review |
+| `01_qupath_extraer_celulas.groovy` | QuPath | Exports per-cell measurements (and a context image) to `export_celulas/` |
+| `02_construir_features.py` | Python | Builds cell, neighborhood, nest-architecture and pixel-context features → `tabla_features.parquet` |
+| `03_entrenar_modelo.py` | Python | Trains the Tumor / Stroma / Infiltrating model (training cohort only, CD16) |
+| `04_inferir_lote.py` | Python | Applies the model to every image of a feature table → `predicciones/` |
+| `04m_aplicar_marcador.py` | Python | Applies the CD16 model to a **new marker** (feature alignment, quality control without ROIs, self-adaptation) → `predicciones/` |
+| `05_qupath_reimportar.groovy` | QuPath | Imports the predictions into QuPath and colors each cell by class |
+| `06_positividad_1.groovy` | QuPath | Per-cell DAB positivity by class (immune markers: positive/negative; molecular markers: 0/1+/2+/3+ with automatic calibration against the negative control) |
+| `07_exportar_positividad.groovy` | QuPath | Exports the counts per image to `positividad_<MARKER>_por_imagen.csv` |
+
+### Shared Python modules
+
+| Module | Used by | What it does |
+|---|---|---|
+| `ts_common.py` | 000, 02, 03, 04, 04m | Shared functions: feature definitions, marker catalog, model loading, morphological profiles |
+| `entorno_mv13.py` | 02, 03, 04, 04m | Keeps the same package versions on every computer (see *Package versions* below) |
+| `vt_transferencia.py` | 04m | Background removal and tumor/stroma verification, used only when the CD16 model is transferred to a new marker |
+
+All scripts and modules must be kept **in the same folder**.
 
 ---
 
-## Requisitos
+## Requirements
 
 ### QuPath
 
 - QuPath **0.7.0**
-- Extensión **StarDist** para QuPath
-- Modelo StarDist **`dsb2018_heavy_augment.pb`**
+- **StarDist** extension for QuPath
+- StarDist model **`dsb2018_heavy_augment.pb`**
 
-### Python (3.10 o superior)
+### Python (3.10 or later)
 
 ```
-pip install numpy pandas scipy scikit-learn joblib pillow matplotlib pyarrow
+pip install numpy pandas scipy scikit-learn joblib pillow matplotlib pyarrow openpyxl
 ```
 
-(`pyarrow` es necesario para leer y escribir `tabla_features.parquet`.)
+`pyarrow` is required to read and write `tabla_features.parquet`.
 
-### Módulos auxiliares (no incluidos en esta carpeta)
+### Package versions
 
-Los scripts de Python importan módulos comunes del pipeline que deben estar **en la misma carpeta** que los scripts:
+`entorno_mv13.py` runs automatically at the start of the Python scripts:
 
-- `ts_common.py` — funciones y catálogo de marcadores compartidos (lo usan 000, 02, 03, 04 y 04m)
-- `entorno_mv13.py` — fija las versiones de los paquetes (lo usan 02, 03, 04 y 04m)
-- `vt_transferencia.py` — verificación de la transferencia (lo usa 04m)
+1. it installs any missing package;
+2. it reads `entorno_modelo.json` (written next to the scripts by `03_entrenar_modelo.py` every time a model is trained) with the package versions used to train the model;
+3. if the computer has different versions of the packages that affect the results (scikit-learn, numpy, scipy, pandas, joblib, threadpoolctl, pyarrow), it installs the model versions in a **separate folder** (`%LOCALAPPDATA%\MV13_5P_entorno\...`) and uses them only for these scripts, without changing the system Python. The first run can take 1–3 minutes.
+
+Manual use (optional):
+
+```
+python entorno_mv13.py               # shows the package versions of this computer and of the model
+python entorno_mv13.py --registrar   # registers this computer's versions as the reference
+```
 
 ---
 
-## Configuración antes de empezar
+## Setup
 
-1. **Ruta del modelo StarDist** — en `00_deteccion_celular_v11.groovy`, línea:
+1. **StarDist model path** — in `00_deteccion_celular_v11.groovy`:
    ```groovy
    def RUTA_MODELO = 'PON_AQUI_TU_RUTA/dsb2018_heavy_augment.pb'
    ```
-   cambia `PON_AQUI_TU_RUTA` por la carpeta donde guardaste el modelo, con barras `/`
-   (por ejemplo `C:/QuPath/modelos/dsb2018_heavy_augment.pb`). Si la ruta no existe, el script se detiene con un mensaje.
+   Replace `PON_AQUI_TU_RUTA` ("put your path here") with the folder where you saved the model, using forward slashes
+   (for example `C:/QuPath/models/dsb2018_heavy_augment.pb`). If the path does not exist, the script stops with an error message.
 
-2. **Marcador** — en `00_deteccion_celular_v11.groovy` elige el preset:
+2. **Marker** — select the preset in `00_deteccion_celular_v11.groovy`:
    ```groovy
    def PRESET = 'CD16'
    ```
-   y en `06_positividad_1.groovy`:
+   and the marker in `06_positividad_1.groovy`:
    ```groovy
    def MARCADOR = "CD16"
    ```
-   Cada marcador tiene su entrada en `PRESETS` (00 y 06) con su tipo (`inmune` o `molecular`), sus vectores de tinción y sus umbrales.
-   **Después de correr el 000 de un marcador inmune, copia los vectores que imprime (`h`, `d`, `bg`) en el preset de ese marcador en el 00 y en el 06.**
+   Each marker has an entry in `PRESETS` (in 00 and 06) with its type (`inmune` = immune or `molecular`), stain vectors and thresholds.
+   **After running 000 for an immune marker, copy the vectors it prints (`h`, `d`, `bg`) into that marker's preset in both 00 and 06.**
 
 ---
 
-## Estructura de carpetas esperada
+## Expected folder structure
 
 ```
-Proyecto/
-├── Output_CD16/                 imágenes originales de CD16 (no se modifican)
-├── Output_CD16_Ajustada/        las crea el 000; aquí va el proyecto de QuPath de CD16
-├── Referencia_CD16/             1-2 imágenes de referencia de color (hematoxilina)
-├── Output_<MARCADOR>/           imágenes originales del marcador nuevo
-├── Referencia_<MARCADOR>/       imágenes de referencia de la DAB del marcador (solo inmunes)
-└── Scripts/                     estos scripts + ts_common.py, entorno_mv13.py, vt_transferencia.py
+Project/
+├── Output_CD16/                 original CD16 images (never modified)
+├── Output_CD16_Ajustada/        created by 000; the CD16 QuPath project goes here
+├── Referencia_CD16/             1-2 reference images for the hematoxylin color
+├── Output_<MARKER>/             original images of the new marker
+├── Referencia_<MARKER>/         reference images for the marker's DAB color (immune markers only)
+└── Scripts/                     all scripts and modules of this repository
 ```
 
-- Los nombres de las imágenes deben contener el código de paciente (`BCnnn`), por ejemplo `A10_CD16_BC087_10X_1.jpg`.
-- Las imágenes de control negativo llevan `Negativo` o `control_N` en el nombre.
+- Image names must contain the patient code (`BCnnn`), e.g. `A10_CD16_BC087_10X_1.jpg`.
+- Negative-control images must contain `Negativo` or `control_N` in their name.
 
 ---
 
-## Uso
+## Usage
 
-### A) Cohorte de entrenamiento (CD16)
+### A) Training cohort (CD16)
 
-1. **Estandarizar las imágenes**
+1. **Standardize the images**
    ```
    python 000_estandarizar_tamano.py --marcador CD16
    ```
-   Opciones útiles: `--simular` (solo muestra qué haría), `--rehacer` (vuelve a procesar todo), `--ancho 2592` (fija el ancho de referencia).
-
-2. **En QuPath**: crea un proyecto dentro de `Output_CD16_Ajustada` y agrega las imágenes.
-3. Dibuja anotaciones **Tumor** y **Stroma** (y, si quieres, **Infiltrante**) en las imágenes de entrenamiento.
-4. `00_deteccion_celular_v11.groovy` con `PRESET = 'CD16'` → *Run for project*.
-5. (Opcional) `1A_Marcar_Artefactos.groovy` → revisa las anotaciones "Artefacto" y borra las que sean tejido válido → `2A_Eliminar_Celulas_en_Artefactos.groovy`.
-6. `01_qupath_extraer_celulas.groovy` → *Run for project* (escribe `export_celulas/` en la carpeta del proyecto).
-7. **Variables**:
+   Useful options: `--simular` (dry run), `--rehacer` (reprocess everything), `--ancho 2592` (fixed reference width).
+2. **In QuPath**: create a project inside `Output_CD16_Ajustada` and add the images.
+3. Draw **Tumor** and **Stroma** annotations (optionally **Infiltrante**) on the training images.
+4. Run `00_deteccion_celular_v11.groovy` with `PRESET = 'CD16'` → *Run for project*.
+5. (Optional) `1A_Marcar_Artefactos.groovy` → review the "Artefacto" annotations and delete those that are valid tissue → `2A_Eliminar_Celulas_en_Artefactos.groovy`.
+6. `01_qupath_extraer_celulas.groovy` → *Run for project* (writes `export_celulas/` in the project folder).
+7. **Features**
    ```
    python 02_construir_features.py --entrada ./export_celulas
    ```
-8. **Entrenamiento**:
+8. **Training**
    ```
    python 03_entrenar_modelo.py --tabla ./tabla_features.parquet
    ```
-   Genera el modelo (`modelo_ts_v10.joblib`), la validación cruzada por paciente y los reportes.
-9. **Predicción**:
+   Produces the model (`modelo_ts_v10.joblib`), patient-grouped cross-validation and reports.
+9. **Prediction**
    ```
    python 04_inferir_lote.py --tabla ./tabla_features.parquet --modelo ./modelo_ts_v10.joblib
    ```
 10. `05_qupath_reimportar.groovy` → *Run for project*.
-11. `06_positividad_1.groovy` con `MARCADOR = "CD16"` → *Run for project*.
+11. `06_positividad_1.groovy` with `MARCADOR = "CD16"` → *Run for project*.
 12. `07_exportar_positividad.groovy` → *Run for project*.
 
-### B) Marcador nuevo (transferencia del modelo de CD16, sin dibujar ROIs)
+### B) New marker (transfer of the CD16 model, no ROIs needed)
 
 1. ```
-   python 000_estandarizar_tamano.py --marcador <MARCADOR>
+   python 000_estandarizar_tamano.py --marcador <MARKER>
    ```
-   (para un marcador inmune, copia los vectores que imprime en el preset del 00 y del 06).
-2. En QuPath: proyecto dentro de `Output_<MARCADOR>_Ajustada`.
-3. `00_deteccion_celular_v11.groovy` con `PRESET = '<MARCADOR>'`.
-4. (Opcional) `1A` → revisión → `2A`.
+   For an immune marker, copy the printed vectors into the marker's preset in 00 and 06.
+2. In QuPath: create a project inside `Output_<MARKER>_Ajustada`.
+3. `00_deteccion_celular_v11.groovy` with `PRESET = '<MARKER>'`.
+4. (Optional) `1A` → review → `2A`.
 5. `01_qupath_extraer_celulas.groovy`.
 6. ```
    python 02_construir_features.py --entrada ./export_celulas
@@ -143,29 +161,29 @@ Proyecto/
 7. ```
    python 04m_aplicar_marcador.py --tabla ./tabla_features.parquet
    ```
-   Busca solo el modelo de CD16; con `--modelo` puedes indicar uno en particular.
-8. `05_qupath_reimportar.groovy` → `06_positividad_1.groovy` con `MARCADOR = "<MARCADOR>"` → `07_exportar_positividad.groovy`.
+   It finds the CD16 model by itself; use `--modelo` to point to a specific one.
+8. `05_qupath_reimportar.groovy` → `06_positividad_1.groovy` with `MARCADOR = "<MARKER>"` → `07_exportar_positividad.groovy`.
 
 ---
 
-## Salidas principales
+## Main outputs
 
-| Paso | Archivo / carpeta |
+| Step | File / folder |
 |---|---|
 | 000 | `Output_<M>_Ajustada/` · `ajuste_tamano_Output_<M>.csv` · `reporte_normalizacion_<M>.csv` · `objetivo_macenko_<M>.json` |
-| 01 | `export_celulas/<imagen>.csv` y `export_celulas/contexto/` |
+| 01 | `export_celulas/<image>.csv` and `export_celulas/contexto/` |
 | 02 | `tabla_features.parquet` · `resumen_para_perfil.zip` |
-| 03 | `modelo_ts_v10.joblib` y reportes de validación |
-| 04 / 04m | `predicciones/<imagen>__pred.csv` · `resumen_cohorte.csv` · `perfiles_por_imagen.csv` |
-| 06 | `positividad/` (calibración y umbrales del marcador) |
-| 07 | `positividad_<M>_por_imagen.csv` (una fila por imagen) |
+| 03 | `modelo_ts_v10.joblib`, validation reports and `entorno_modelo.json` |
+| 04 / 04m | `predicciones/<image>__pred.csv` · `resumen_cohorte.csv` · `perfiles_por_imagen.csv` |
+| 06 | `positividad/` (calibration and thresholds of the marker) |
+| 07 | `positividad_<M>_por_imagen.csv` (one row per image) |
 
 ---
 
-## Notas
+## Notes
 
-- **Marcadores inmunes** (CD16, CD56, CD8, FoxP3…): se normalizan con Macenko en el 000 y se clasifican como positiva/negativa.
-  **Marcadores moleculares** (MICA, PODN…): **no** se normalizan; se gradúan 0/1+/2+/3+ con calibración automática a partir del control negativo en el 06.
-- La DAB **nunca** se usa como variable del modelo de clasificación: la clase de la célula depende solo de su morfología y su contexto.
-- Si vuelves a correr la detección (00), las células dentro de los artefactos reaparecen: corre otra vez el 2A.
-- Si corriges clases a mano en QuPath después del 06, basta con volver a correr el 07.
+- **Immune markers** (CD16, CD56, CD8, FoxP3…) are Macenko-normalized in 000 and scored as positive/negative.
+  **Molecular markers** (MICA, PODN…) are **not** normalized; they are graded 0/1+/2+/3+ with automatic calibration against the negative control in 06.
+- DAB is **never** used as a feature of the classification model: the class of a cell depends only on its morphology and context.
+- If nucleus detection (00) is run again, the cells inside artifacts come back: run 2A again.
+- If cell classes are corrected by hand in QuPath after 06, just run 07 again.
