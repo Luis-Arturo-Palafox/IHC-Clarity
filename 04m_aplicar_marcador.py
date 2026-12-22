@@ -1,47 +1,3 @@
-# -*- coding: utf-8 -*-
-"""
-04m_aplicar_marcador.py   (MV13_5P - el modelo de CD16 aplicado a un marcador NUEVO, sin ROIs)
-=================================================================================================
-Un marcador nuevo (MICA, PODN, LAG3, FOXP3, CD8...) se trata como una COHORTE DE VALIDACION
-ESPECIAL: no hace falta dibujar ROIs Tumor/Stroma. Va despues de:
-    000 (escala como CD16; Macenko solo inmunes) -> QuPath 00 (PRESET del marcador) -> 01 -> 02
-
-Que hace, solo y en orden:
-  1. Busca el modelo de CD16 (cohorte de entrenamiento de Output_CD16...) y la tabla del marcador.
-  1b. Usa el modelo TRANSFERIBLE de CD16: el mismo entrenamiento (tus ROIs de CD16, perfiles,
-     especialistas) pero SIN las variables que dependen del tono de la tincion (contexto de pixel
-     y, en moleculares, la hematoxilina). Lo crea solo la primera vez, junto al modelo de CD16.
-  2. ALINEACION (capas 1 y 2, solo si el modelo usa hematoxilina): prueba en una muestra de imagenes
-       - la hematoxilina medida en cada espacio que trae el 00 v11.3 (control / imagen / CD16)
-       - y el ajuste de escala con los NUCLEOS ANCLA (linfocitos: H_ref de CD16 / H_ref de la imagen)
-     y se queda con la version cuyas variables se parecen MAS a las del entrenamiento de CD16
-     (corrimiento ponderado por importancia, como el 14). Si nada mejora, la tabla queda tal cual.
-  3. Aplica el modelo de CD16 con el 04 (perfil P1-P5 automatico de cada imagen, su especialista,
-     filtro de tamano, detector de linfocitos, infiltrantes...). Las predicciones quedan en
-     predicciones\\ -> el 05 las importa a QuPath como siempre.
-  4. CONTROL DE CALIDAD SIN ROIs: % incierto, nucleos grandes agrupados llamados Estroma (en CD16 ~2 %),
-     corrimiento, anclas, INVARIANCIA A LA DAB (moleculares:
-     dentro de los nidos la clase no debe depender de 0/1+/2+/3+) y CONCORDANCIA con CD16 de la
-     misma paciente (perfil).
-  5. AUTOADAPTACION (capa 3, si hace falta): entrena "CD16 + <marcador>" con tus etiquetas de CD16
-     + pseudoetiquetas de alta certeza del marcador (equilibradas por imagen, perfil y nivel de DAB).
-     Solo se acepta si mejora el control de calidad; si no, se queda el modelo de CD16.
-  5b. MV13_5P_T (SOLO en transferencia, el modelo de CD16 no cambia): con vt_transferencia.py
-     - retira las detecciones del FONDO que hayan quedado (red de seguridad del 00f): clase "Fondo",
-       el 05 las borra de QuPath;
-     - VERIFICACION TUMOR/ESTROMA en las dos direcciones: grupos cohesivos de celulas pequenas
-       que el modelo dejo como Estroma -> Tumor (por grupo, con la regla de los linfocitos de la imagen,
-       la coherencia de fibras y el empaquetamiento), Infiltrantes DAB- con aspecto tumoral dentro del nido
-       -> Tumor, y grupitos Tumor de aspecto estromal -> Estroma.
-       Con ROIs de verificacion solo se acepta si la BACC no baja.
-     Figuras de revision: verificacion_transferencia\\<imagen>__verificacion.png
-  6. Informe: informe_04m_<MARCADOR>.xlsx (+ figura de invariancia).
-Si dibujaste ROIs de verificacion (opcional), tambien calcula sensibilidad / especificidad /
-BACC sin usarlas para predecir, y la sensibilidad por nivel de DAB.
-
-Uso: boton > (busca solo la tabla y el modelo), o
-    python 04m_aplicar_marcador.py --tabla "...\\tabla_features.parquet" [--modelo "...\\modelo_ts_v10.joblib"]
-"""
 import argparse
 import glob
 import json
@@ -52,7 +8,7 @@ import sys
 import warnings
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import entorno_mv13  # noqa: E402  mismas versiones de paquetes que el modelo en todas las PCs
+import entorno_mv13
 entorno_mv13.preparar()
 
 import joblib
@@ -62,40 +18,22 @@ import pandas as pd
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ts_common as tc
 
-# =====================================================================================
-MARCADOR = "auto"       # "auto" = del nombre de las imagenes (CD8, MICA...); o escribelo
-VERSION_MODELO = "auto" # "auto" = la de DEFECTO_POR_TIPO (abajo); "transferible" o "completo" para forzarla.
-                        #   transferible = CD16 sin las variables que dependen del tono de la tincion
-                        #   (se crea solo la primera vez en modelos_transferibles\); completo = el normal.
-# Version y opciones del 04 por tipo de marcador SIN ROIs (probado en MICA, PODN, LAG3 y FOXP3, ver LEEME 25).
-# Con ROIs de verificacion el 04m prueba transferible/completo x con/sin filtro de tamano y elige.
-# MV13_5P: verificacion morfologica al pasar el modelo a otro marcador (inmune o molecular): las celulas Tumor
-# fusiformes, pequenas y oscuras o muy oscuras frente al tumor de su imagen pasan a Stroma (o Infiltrante en nido).
-# Con ROIs, el 04m mide la mejor combinacion CON y SIN verificacion y se queda con la de mejor BACC.
+MARCADOR = "auto"
+VERSION_MODELO = "auto"
 VERIFICACION_MORFOLOGICA = True
-# MV13_5P_T: pasos que SOLO corren al transferir a otro marcador (ver vt_transferencia.py)
-VERIFICACION_TRANSFERENCIA = True   # segunda opinion tumor/estroma (S->T en nidos de celulas pequenas, T->S)
-FONDO_TRANSFERENCIA = True          # red de seguridad del 00f: retira detecciones en el vidrio / fragmentos sueltos
-FIGURAS_VERIFICACION = True         # una figura por imagen con los cambios (para revisar rapido)
+VERIFICACION_TRANSFERENCIA = True
+FONDO_TRANSFERENCIA = True
+FIGURAS_VERIFICACION = True
 DEFECTO_POR_TIPO = {
-    "molecular": ("transferible", []),       # con filtro de tamano: las celulas del tamano de un linfocito
-    "inmune": ("completo", []),              # no quedan como Tumor (MICA: mismo BACC, 8-19 % menos falsos tumor)
+    "molecular": ("transferible", []),
+    "inmune": ("completo", []),
 }
-MODO_PERFIL = "mixto"   # perfil de cada paciente: "mixto" (consenso de sus imagenes, recomendado), "imagen" o
-                        #   "paciente" (ver el 04). Con 2-4 imagenes por paciente evita que UN campo con pocos
-                        #   nidos (p. ej. P4) le quite los infiltrantes a una paciente P1.
-ROIS_SOLO_MEDIR = False # con ROIs de verificacion: False = el 04m prueba 4 combinaciones y elige la mejor con esas
-                        #   ROIs (bueno para TRABAJAR, pero sus metricas salen optimistas porque eligio con ellas);
-                        #   True = usa la combinacion por defecto del tipo de marcador (fijada de antemano) y las ROIs
-                        #   SOLO miden -> metricas HONESTAS para el articulo (las lee el 15 con COHORTE = "marcador").
-ALINEAR = "auto"        # "auto" = prueba las variantes y se queda con la mas parecida a CD16; "no"
-ADAPTAR = "no"          # autoadaptacion con pseudoetiquetas: "no" (defecto) | "auto" (si el control de calidad
-                        #   lo pide) | "si". En la prueba MV12.3 bajo el % Incierto pero no subio la exactitud
-                        #   (MICA 0.881 -> 0.868; LAG3 0.792 -> 0.794): queda como opcion, no por defecto.
-NUCLEOS = "auto"              # <-- "auto" = todos los de la PC menos uno (version estandar);
-#                                   o escribe un numero, p. ej. NUCLEOS = 4
-MUESTRA_IMAGENES = 12   # imagenes para elegir la alineacion (luego se aplica a todas)
-# Niveles de DAB para el informe de invariancia (los MISMOS umbrales y compartimento del 06)
+MODO_PERFIL = "mixto"
+ROIS_SOLO_MEDIR = False
+ALINEAR = "auto"
+ADAPTAR = "no"
+NUCLEOS = "auto"
+MUESTRA_IMAGENES = 12
 NIVELES_DAB = {
     "MICA":    ("citoplasma", [0.02, 0.05, 0.10]),
     "PODN":    ("celula", [0.07, 0.10, 0.14]),
@@ -103,14 +41,12 @@ NIVELES_DAB = {
     "S100B":   ("celula", [0.07, 0.10, 0.14]),
     "FOXP3":   ("nucleo", [0.10]),
 }
-NIVELES_DAB_INMUNE = ("celula", [0.10])      # inmunes sin entrada propia: positiva / negativa
+NIVELES_DAB_INMUNE = ("celula", [0.10])
 NIVELES_DAB_MOLECULAR = ("celula", [0.07, 0.10, 0.14])
-# Metas del control de calidad (semaforo)
 META_CORRIMIENTO = 0.30
-META_INCIERTO = 5.0          # %
-META_INVARIANCIA = 0.05      # caida maxima de % tumor en nidos entre niveles de DAB
-META_GRANDES = 10.0          # % maximo de nucleos grandes agrupados (aspecto tumoral) llamados Estroma
-# =====================================================================================
+META_INCIERTO = 5.0
+META_INVARIANCIA = 0.05
+META_GRANDES = 10.0
 
 warnings.filterwarnings("ignore")
 AQUI = os.path.dirname(os.path.abspath(__file__))
@@ -124,13 +60,12 @@ def p(msg):
     print(f"[04m] {msg}", flush=True)
 
 
-# ------------------------------------------------------------------ busquedas
 def buscar_modelo(tabla):
     m, por_que = tc.buscar_modelo_entrenamiento(tabla)
     if m:
         return m, por_que
     base = os.path.dirname(os.path.abspath(tabla))
-    for sube in range(1, 5):                      # carpetas Output_CD16* hermanas o de mas arriba
+    for sube in range(1, 5):
         raiz = os.path.abspath(os.path.join(base, *([os.pardir] * sube)))
         try:
             hijos = [os.path.join(raiz, d) for d in os.listdir(raiz)]
@@ -138,7 +73,6 @@ def buscar_modelo(tabla):
             continue
         cands = []
         for h in hijos:
-            # MV13_5P: Output_CD16_Evaluación(_Ajustada) es de EVALUACION: el modelo nunca se busca ahi
             if os.path.isdir(h) and "cd16" in os.path.basename(h).lower() \
                     and "evaluaci" not in tc._norm_nombre_carpeta(os.path.basename(h)) \
                     and not tc.es_carpeta_cd16_evaluacion(h):
@@ -170,7 +104,6 @@ def guardar(df, ruta):
         df.to_csv(ruta, index=False)
 
 
-# ------------------------------------------------------------------ alineacion
 def espacios_disponibles(df):
     return [k for k in ESPACIOS if f"Nucleus: Hematoxylin ({k}): Mean" in df.columns]
 
@@ -183,7 +116,6 @@ def espacio_principal(df):
 
 
 def con_espacio(df, k):
-    """Copia con la hematoxilina 'cruda' tomada del espacio k (columnas '(k)' del 00 v11.3)."""
     d = df.copy()
     mapa = {"hema_media": f"Nucleus: Hematoxylin ({k}): Mean", "hema_std": f"Nucleus: Hematoxylin ({k}): Std.Dev.",
             "hema_max": f"Nucleus: Hematoxylin ({k}): Max", "hema_min": f"Nucleus: Hematoxylin ({k}): Min",
@@ -195,7 +127,6 @@ def con_espacio(df, k):
 
 
 def con_anclas(df, h_obj):
-    """Copia con la hematoxilina de cada imagen reescalada para que sus anclas midan h_obj."""
     d = df.copy()
     fac = {}
     for im, g in d.groupby("imagen", sort=False):
@@ -210,7 +141,6 @@ def con_anclas(df, h_obj):
 
 
 def reconstruir(df, n_jobs):
-    """Recalcula las variables (sin contexto de pixel: no dependen de la hematoxilina medida)."""
     px = [c for c in df.columns if c.startswith(tc.PREFIJO_PIXEL)]
     out = tc.construir_features(df, dir_contexto=None, reportar=False, n_jobs=n_jobs)
     for c in px:
@@ -235,7 +165,6 @@ def h_obj_cd16(bundle, tabla_ent):
     return np.nan, ""
 
 
-# ------------------------------------------------------------------ 04 / 03
 def correr(script, args_):
     cmd = [sys.executable, os.path.join(AQUI, script)] + [str(a) for a in args_]
     p("   > " + " ".join([script] + [str(a) for a in args_]))
@@ -252,8 +181,6 @@ PERFILES_04 = None
 
 
 def buscar_perfiles_tuyos(proyecto, dado=None):
-    """Tus perfiles para este marcador: el CSV que indicas, las correcciones del 04b
-    (revision_perfiles\\perfiles_revision.csv, columna perfil_correcto) o perfiles_imagen.csv del proyecto."""
     if dado:
         return os.path.abspath(dado) if os.path.isfile(dado) else None
     for c in (os.path.join(proyecto, "revision_perfiles", "perfiles_revision.csv"),
@@ -292,7 +219,6 @@ def leer_pred(carpeta):
     return pd.concat([pd.read_csv(f, low_memory=False) for f in fs], ignore_index=True)
 
 
-# ------------------------------------------------------------------ control de calidad
 def niveles_dab(df, marcador, tipo):
     comp, umb = NIVELES_DAB.get(marcador, NIVELES_DAB_INMUNE if tipo == "inmune" else NIVELES_DAB_MOLECULAR)
     col = next((c for c in COL_COMP[comp] if c in df.columns), None)
@@ -315,9 +241,6 @@ def vecinos_tumor(df, clase, k=10):
 
 
 def _ids_unicos(df):
-    """MV13_5P: ids de celula repetidos. Si TODAS las celulas de una imagen tienen el mismo id, el export
-    venia con las columnas corridas (coma en el nombre de la imagen): esa imagen se EXCLUYE (sus datos estan
-    desplazados). Otros repetidos se hacen unicos para no detener el 04m."""
     ids = df["id"].astype(str)
     dup = ids.duplicated(keep=False)
     if not dup.any():
@@ -345,7 +268,6 @@ def _ids_unicos(df):
 
 
 def control_calidad(df, pred, bundle, marcador, tipo, nombre):
-    """Indicadores sin ROIs (y con ROIs si las hay). df y pred alineados por 'id'."""
     pr = pred.drop_duplicates("id").set_index("id").reindex(df["id"])
     clase = pr["clase_predicha"].astype(str).to_numpy()
     prob = pd.to_numeric(pr["prob_tumor"], errors="coerce").to_numpy(float)
@@ -353,7 +275,6 @@ def control_calidad(df, pred, bundle, marcador, tipo, nombre):
     corr, _, _ = tc.corrimiento_features(bundle, df)
     res = {"variante": nombre, "corrimiento": corr, "pct_incierto": 100 * float((clase == tc.CLASE_INCIERTO).mean()),
            "pct_tumor": 100 * float((clase == tc.CLASE_TUMOR).mean())}
-    # nucleos grandes agrupados (aspecto tumoral) que el modelo llama Estroma: en CD16 ~2 %
     if {"c_area_rel", "v_grande_s3"} <= set(df.columns):
         gr = (pd.to_numeric(df["c_area_rel"], errors="coerce").to_numpy(float) >= 2.5) & \
              (pd.to_numeric(df["v_grande_s3"], errors="coerce").to_numpy(float) >= 0.5)
@@ -371,15 +292,10 @@ def control_calidad(df, pred, bundle, marcador, tipo, nombre):
         if tipo != "inmune" and len(inv) >= 2:
             base_ = inv["pct_tumor"].iloc[:2].max()
             res["caida_invariancia"] = float(base_ - inv["pct_tumor"].iloc[-1])
-    # con ROIs (opcional): metricas honestas (el 04 corrio con --ignorar-anotaciones)
     if "label" in df.columns:
         y = df["label"].astype(str).to_numpy()
         m = np.isin(y, [tc.CLASE_TUMOR, tc.CLASE_ESTROMA])
         if m.sum() >= 50 and (y[m] == tc.CLASE_TUMOR).sum() >= 20 and (y[m] == tc.CLASE_ESTROMA).sum() >= 20:
-            # IGUAL que el 15 (EXCLUIR_REASIGNADAS): positivo = region tumoral (Tumor o Infiltrante); de tus ROIs
-            # Tumor no se califican las celulas que una REGLA del modelo paso a Infiltrante o a Estroma (filtro de
-            # tamano, estroma limitrofe, linfocito, correccion por perfil). Asi el 04m elige con la misma medida
-            # que despues reporta el 15.
             reg_t = np.isin(clase, [tc.CLASE_TUMOR, tc.CLASE_INFILTRANTE])
 
             def _flag(c):
@@ -406,7 +322,6 @@ def control_calidad(df, pred, bundle, marcador, tipo, nombre):
                 s = s[s["size"] >= 20]
                 for i, r_ in s.iterrows():
                     res[f"sens_nivel_{i}"] = float(r_["mean"])
-    # por imagen
     for im, idx in df.groupby("imagen", sort=False).indices.items():
         c = clase[idx]
         h, a, n = tc.h_ref_anclas(df.iloc[idx])
@@ -424,14 +339,12 @@ def control_calidad(df, pred, bundle, marcador, tipo, nombre):
 
 
 def puntaje(res):
-    """Menor = mejor. Combina incierto, nucleos grandes llamados Estroma e invariancia (sin usar ROIs)."""
     s = res.get("pct_incierto", 0) / META_INCIERTO + res.get("pct_grandes_a_estroma", 0) / META_GRANDES
     if np.isfinite(res.get("caida_invariancia", np.nan)):
         s += max(0.0, res["caida_invariancia"]) / META_INVARIANCIA
     return float(s)
 
 
-# ------------------------------------------------------------------ autoadaptacion
 def pseudo_etiquetas(df, pred, marcador, tipo, max_por_clase=500, semilla=0):
     rng = np.random.default_rng(semilla)
     pr = pred.drop_duplicates("id").set_index("id").reindex(df["id"])
@@ -442,8 +355,6 @@ def pseudo_etiquetas(df, pred, marcador, tipo, max_por_clase=500, semilla=0):
     niv, _, _ = niveles_dab(df, marcador, tipo)
     if niv is None or tipo == "inmune":
         niv = np.zeros(len(df), int)
-    # Tumor seguro: muy probable y rodeado de tumor; o centro de nido (contexto) aunque la DAB lo
-    # haya hecho dudar (asi el modelo adaptado aprende tambien tumor 3+). Nunca linfocitos chicos.
     T = (((prob >= 0.85) & (vt >= 0.7)) | ((vt >= 0.9) & (np.nan_to_num(area, nan=0) >= 1.8))) \
         & (clase != tc.CLASE_INFILTRANTE)
     S = (prob <= 0.15) & (vt <= 0.2) & np.isin(clase, [tc.CLASE_ESTROMA])
@@ -453,7 +364,7 @@ def pseudo_etiquetas(df, pred, marcador, tipo, max_por_clase=500, semilla=0):
         if len(it):
             niveles = np.unique(niv[it])
             cuota = max(1, max_por_clase // len(niveles))
-            for nv in niveles:                         # equilibrado por nivel de DAB
+            for nv in niveles:
                 c_ = it[niv[it] == nv]
                 lab[rng.choice(c_, min(len(c_), cuota), replace=False)] = tc.CLASE_TUMOR
         is_ = idx[S[idx]]
@@ -473,7 +384,6 @@ def adaptar(df, pred, perfiles, bundle, tabla_ent, carpeta, marcador, tipo, n_jo
     D["label"] = lab
     D["es_correccion"] = 0
     D["origen_etiqueta"] = "pseudo_" + marcador
-    # perfil de cada imagen (del 04) como prefijo P#_ (asi el 03 lo toma) + los de CD16
     pm = dict(zip(perfiles["imagen"].astype(str), perfiles["perfil"].astype(str))) if len(perfiles) else {}
     cod = lambda per: (tc.PERFIL_CODIGO.get(tc.normalizar_perfil(per)) if tc.normalizar_perfil(per) else None)
     nuevo = {im: (f"P{cod(pm[im])}_{im}" if im in pm and cod(pm[im]) else im) for im in D["imagen"].astype(str).unique()}
@@ -497,9 +407,7 @@ def adaptar(df, pred, perfiles, bundle, tabla_ent, carpeta, marcador, tipo, n_jo
     return salida
 
 
-# ------------------------------------------------------------------ concordancia con CD16
 def concordancia_cd16(perfiles, modelo):
-    """Perfil de la misma paciente en CD16 (perfiles del entrenamiento y de otras cohortes de CD16)."""
     raiz = os.path.dirname(os.path.dirname(os.path.abspath(modelo)))
     csvs = []
     for rt, dirs, fs in os.walk(raiz):
@@ -531,10 +439,7 @@ def concordancia_cd16(perfiles, modelo):
     return pd.DataFrame(filas)
 
 
-# ------------------------------------------------------------------ modelo transferible
 def ruta_transferible(modelo, tipo):
-    """modelos_transferibles/modelo_MV13_5P_Transferible[_inmune].joblib junto al modelo de CD16
-    (acepta tambien los nombres de MV12.3)."""
     suf = "_inmune" if tipo == "inmune" else ""
     d = os.path.dirname(os.path.abspath(modelo))
     for c in (os.path.join(d, "modelos_transferibles", f"modelo_MV13_5P_Transferible{suf}.joblib"),
@@ -546,7 +451,6 @@ def ruta_transferible(modelo, tipo):
 
 
 def asegurar_transferible(modelo, tipo, tabla_ent, n_jobs, arboles):
-    """Ruta del modelo transferible de CD16 (lo entrena UNA vez junto al modelo de CD16 si no existe)."""
     r = ruta_transferible(modelo, tipo)
     if os.path.exists(r):
         return r
@@ -571,7 +475,6 @@ def usa_hematoxilina(bundle):
     return any(("hema" in f or "hfondo" in f) for f in (bundle.get("features1") or []))
 
 
-# ------------------------------------------------------------------ main
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--tabla", default=None, help="tabla_features del marcador nuevo (salida del 02)")
@@ -607,7 +510,6 @@ def main():
         if args.tabla is None:
             sys.exit("[04m] No encontre la tabla del marcador nuevo: usa --tabla \"ruta\".")
     args.tabla = os.path.abspath(args.tabla)
-    # la tabla buena es la del 02 (QuPath_<M>\tabla_features.parquet), no las intermedias del propio 04m
     carp_ = os.path.dirname(args.tabla)
     while os.path.basename(carp_).lower() in ("aplicacion_04m", "eleccion", "adaptado", "transferible", "completo"):
         carp_ = os.path.dirname(carp_)
@@ -633,7 +535,6 @@ def main():
     if "id" not in df.columns:
         df["id"] = [f"c{i}" for i in range(len(df))]
     df = _ids_unicos(df)
-    # MV13_5P: proyecto dentro de Output_CD16EVAL / Output_CD16_Evaluación -> marcador CD16EVAL (no CD16)
     if args.marcador == "auto" and getattr(tc, "es_carpeta_cd16_evaluacion", lambda r: False)(args.tabla):
         args.marcador = tc.MARCADOR_CD16_EVALUACION
         p(f"Proyecto de CD16 de EVALUACION (por la carpeta): marcador {args.marcador}, distinto del CD16 de entrenamiento")
@@ -644,7 +545,6 @@ def main():
         VERIFICACION_MORFOLOGICA = False
     marcador = nombre_m or (args.marcador if args.marcador != "auto" else "NUEVO")
     tipo = "inmune" if tipo == "inmune" else "molecular"
-    # ---- MV13_5P: umbral de POSITIVIDAD inmune calibrado con el control negativo (solo lo usa el 06) ----
     proyecto_ = os.path.dirname(os.path.abspath(args.tabla))
     f_umb = os.path.join(proyecto_, tc.ARCHIVO_UMBRAL_INMUNE.format(m=marcador))
     if tipo == "inmune" and args.sin_calibrar_inmune:
@@ -676,12 +576,11 @@ def main():
     if hay_roi:
         p("Tienes ROIs de verificacion: se usan SOLO para medir (no para predecir).")
 
-    # ---------------- 1) version del modelo de CD16 y opciones del 04 ----------------
     v_def, o_def = DEFECTO_POR_TIPO[tipo]
     if args.version_modelo != "auto":
         v_def = args.version_modelo
     configs = [(v_def, tuple(o_def))]
-    if hay_roi and args.version_modelo == "auto" and not args.rois_solo_medir:   # con ROIs: se prueban y se elige
+    if hay_roi and args.version_modelo == "auto" and not args.rois_solo_medir:
         configs = [(v, tuple(o)) for v in ("transferible", "completo") for o in ([], ["--sin-filtro-tamano"])]
     rutas = {}
     for v in sorted({c[0] for c in configs}):
@@ -691,7 +590,6 @@ def main():
     configs = [c for c in configs if c[0] in rutas] or [("completo", ())]
     rutas.setdefault("completo", args.modelo)
 
-    # ---------------- 2) alineacion de la hematoxilina (solo si el modelo la usa) ----------------
     tablas, info_al = {}, {}
     for nom_m in sorted({c[0] for c in configs}):
         ruta_m = rutas[nom_m]
@@ -713,7 +611,6 @@ def main():
         tablas[nom_m] = (t_al, df_al, b_, ruta_m)
         info_al[nom_m] = {"variante": elegido, "factores": fac, "variantes": variantes}
 
-    # ---------------- 3) con ROIs: elegir version y opciones en las imagenes con ROIs ----------------
     evaluacion = []
     if len(configs) > 1:
         imgs_roi = df.loc[df["label"].isin([tc.CLASE_TUMOR, tc.CLASE_ESTROMA]), "imagen"].value_counts()
@@ -733,7 +630,7 @@ def main():
             p(_linea(r_))
             evaluacion.append({**r_, "version": v, "opciones": " ".join(o)})
         mejor = max(evaluacion, key=lambda r_: r_.get("bacc", -1))
-        if VERIFICACION_MORFOLOGICA:                 # MV13_5P: la misma combinacion SIN verificacion morfologica
+        if VERIFICACION_MORFOLOGICA:
             v, o = mejor["version"], tuple(mejor["opciones"].split()) + ("--sin-verificacion-morfologica",)
             t_al, df_al, b_, ruta_m = tablas[v]
             m_ = df_al["imagen"].isin(imgs_roi).to_numpy(); d_sub = df_al.loc[m_]
@@ -751,7 +648,6 @@ def main():
         p(f"-> Con tus ROIs se elige: {mejor['version']} {mejor['opciones'] or '(sin opciones)'} "
           f"(BACC {mejor.get('bacc', float('nan')):.3f})")
 
-    # ---------------- 4) aplicar a TODAS las imagenes ----------------
     final, opciones = configs[0]
     version_base = final
     t_al, df_al, b_, ruta_m = tablas[final]
@@ -765,7 +661,6 @@ def main():
                               modelo=ruta_m, df=df_al, bundle=b_, tabla=t_al)}
     R = resultados[final]
 
-    # ---------------- 5) autoadaptacion ----------------
     r0 = R["res"]
     hace_falta = (r0["pct_incierto"] > META_INCIERTO or r0.get("pct_grandes_a_estroma", 0) > META_GRANDES
                   or r0.get("caida_invariancia", 0) > META_INVARIANCIA)
@@ -802,7 +697,6 @@ def main():
           + ("" if hay_roi else " Opciones: ROIs de verificacion en 3-5 imagenes (el 04m elige solo la mejor "
                                 "combinacion y te da metricas reales) o --adaptar si."))
 
-    # ---------------- 5b) MV13_5P_T: fondo + verificacion tumor/estroma (solo transferencia) ----------------
     pred_v, diag_v = None, pd.DataFrame()
     if (VERIFICACION_TRANSFERENCIA and not args.sin_verificacion_transferencia) or (FONDO_TRANSFERENCIA and not args.sin_fondo):
         try:
@@ -835,7 +729,6 @@ def main():
             p(f"AVISO: la verificacion de transferencia fallo ({type(e).__name__}: {e}); se quedan las predicciones del modelo.")
             pred_v = None
 
-    # ---------------- predicciones finales donde las busca el 05 ----------------
     destino = os.path.join(os.path.dirname(args.tabla), "predicciones")
     if os.path.isdir(destino):
         shutil.rmtree(destino)
@@ -843,7 +736,7 @@ def main():
     for f in ("resumen_cohorte.csv", "perfiles_por_imagen.csv", "perfiles_por_paciente.csv", "diagnostico_filtro_tamano.csv"):
         if os.path.exists(os.path.join(R["carpeta"], f)):
             shutil.copy2(os.path.join(R["carpeta"], f), os.path.join(os.path.dirname(args.tabla), f))
-    if pred_v is not None:                       # MV13_5P_T: predicciones verificadas (mismas columnas + las nuevas)
+    if pred_v is not None:
         for img_, g_ in pred_v.groupby("imagen", sort=False):
             g_.to_csv(os.path.join(destino, f"{img_}__pred.csv"), index=False)
         diag_v.to_csv(os.path.join(os.path.dirname(args.tabla), "verificacion_transferencia.csv"), index=False,
@@ -852,7 +745,7 @@ def main():
             if len(diag_v) else diag_v
         for _, f_ in rev_.iterrows():
             p(f"   REVISAR {f_['imagen']}: {f_['motivo']}")
-    try:                                         # MV13_5P: que hizo el perfil por paciente
+    try:
         PF_ = pd.read_csv(os.path.join(os.path.dirname(args.tabla), "perfiles_por_imagen.csv"))
         if "motivo_perfil" in PF_:
             mov_ = PF_[PF_["motivo_perfil"].astype(str).str.contains("->", regex=False)]
@@ -864,14 +757,12 @@ def main():
     except Exception:
         pass
 
-    # ---------------- escala: linfocitos (anclas) del marcador vs los de CD16 ----------------
     A16 = tc.cargar_modelo(args.modelo).get("anclas_entrenamiento")
     if isinstance(A16, pd.DataFrame) and len(A16) and "a_ref_anclas_px2" in R["img"]:
         q = float(np.sqrt(np.nanmedian(R["img"]["a_ref_anclas_px2"]) / np.nanmedian(A16["a_ref_anclas"])))
         p(f"Escala: los linfocitos de {marcador} miden {q:.2f} veces (diametro) los de CD16"
           + ("" if 0.85 <= q <= 1.18 else " -> AVISO: revisa el aumento / el 000 (--ancho): el modelo mide en pixeles"))
 
-    # ---------------- 4/6) informe ----------------
     conc = concordancia_cd16(leer_perfiles(R["carpeta"]), args.modelo)
     if len(conc):
         p(f"Perfil igual al de CD16 en la misma paciente: {int(conc['coincide'].sum())} de {len(conc)} pacientes")
@@ -925,7 +816,6 @@ def main():
 
 
 def buscar_dir_contexto(tabla):
-    """export_celulas\\contexto del proyecto del marcador (lo escribe el 01)."""
     base = os.path.dirname(os.path.abspath(tabla))
     for c in (os.path.join(base, "export_celulas", "contexto"), os.path.join(base, "contexto")):
         if os.path.isdir(c):
@@ -944,7 +834,6 @@ def leer_perfiles(carpeta):
 
 
 def alinear(df, bundle, tabla_ent, n_jobs):
-    """(variante elegida, factores de anclas, tabla de variantes) en una muestra de imagenes."""
     imgs = df["imagen"].unique()
     dm = df[df["imagen"].isin(pd.Series(imgs).sample(MUESTRA_IMAGENES, random_state=0))].copy() \
         if len(imgs) > MUESTRA_IMAGENES else df.copy()

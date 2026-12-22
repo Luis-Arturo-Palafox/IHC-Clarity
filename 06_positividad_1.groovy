@@ -1,58 +1,3 @@
-/**
- * =============================================================================
- *  06_positividad.groovy   (QuPath 0.7.0 | H-DAB | MV13_5P v5.2 ROI Negativo - 06 + 06b EN UN SOLO SCRIPT)
- * =============================================================================
- *  Positividad DAB por celula, separada por clase del modelo:
- *      Tumor | Estroma | Infiltrante (de tumor) | Incierto
- *
- *  UNA SOLA LINEA para elegir el marcador:   def MARCADOR = "MICA"
- *  UN SOLO PASO:  Run -> Run for project   (ya no hay 06b aparte)
- *
- *  Dos tipos de marcador (definidos en PRESETS, abajo):
- *    - "inmune"    (CD16, CD56, CD161, CD8...): positiva / negativa con el umbral del preset.
- *    - "molecular" (PODN, MICA, IL22RA2, S100B): Negativa / 1+ / 2+ / 3+ en nucleo, citoplasma y
- *                  celula completa; el compartimento "principal" del preset colorea. Membrana opcional.
- *
- *  MOLECULARES: CALIBRACION AUTOMATICA DENTRO DEL MISMO SCRIPT
- *    En la PRIMERA imagen de "Run for project" el script:
- *      1) mide el DAB de cada celula de TODAS las imagenes del proyecto (fondo medido en el vidrio de
- *         cada imagen) y lo guarda en positividad/calibracion/<imagen>__dab_<MARCADOR>.csv,
- *      2) calibra con el CONTROL NEGATIVO (imagen con "control_N" o "Negativo" en el nombre):
- *         - FONDO POR LOTE: piso (p5) del estroma de cada lote ("NA4" en NA4_MICA_...) menos el del
- *           control; se resta a cada celula de ese lote,
- *         - 1+ = percentil 95 del control, POR CLASE (Tumor / Estroma / Infiltrante),
- *         - 2+ / 3+ = ESCALA POR POBLACIONES (por defecto): las tumorales positivas del proyecto se
- *           describen como tres poblaciones de tincion (leve, moderada, fuerte) y los cortes van donde
- *           una celula pasa a ser mas probable de la siguiente poblacion (opciones: 'rangos', 'porcentajes'),
- *         y guarda positividad/umbrales_<MARCADOR>_calibrados.txt (+ reportes de control de calidad),
- *      3) clasifica esa imagen. Las demas imagenes del lote usan esa calibracion y solo se clasifican.
- *    La calibracion se rehace SOLA si cambia algo: imagenes nuevas, celulas distintas (modelo
- *    re-aplicado), VECTORES DISTINTOS en el preset del marcador (se vuelve a medir todo el proyecto
- *    con los vectores nuevos), o borras el archivo de umbrales. Si solo corres "Run" en una imagen y no hay
- *    calibracion, tambien la hace (mide todo el proyecto: tarda).
- *    Celulas sin medicion (NaN) se excluyen. "DAB neto mediana" por clase = medida continua.
- *
- *  v5.2 -- ROI "NEGATIVO" (cuando NO tienes una imagen completa de control negativo):
- *    Dibuja en QuPath una anotacion (rectangulo, poligono o pincel) y ponle de NOMBRE o de CLASE
- *    "Negativo" (tambien sirve "Control_N" / "Ctrl neg") en cualquier imagen del proyecto, sobre tejido
- *    que sea control negativo. Puedes poner varias, en una o en varias imagenes. Guarda la imagen.
- *      - Las celulas cuyo centro cae dentro de ese ROI se usan en la calibracion EXACTAMENTE como si
- *        fueran una imagen "Negativo" (1+ = p95 por clase, piso del fondo, mediana del control).
- *      - USAR_ROI_NEGATIVO = 'si_no_hay_imagen' (por defecto): los ROI solo se usan si el proyecto NO
- *        tiene una imagen completa con "Negativo" en el nombre. 'siempre' = junta imagen(es) y ROI.
- *        'nunca' = se ignoran los ROI.
- *      - EXCLUIR_ROI_DE_RESULTADOS = true: esas celulas NO cuentan en los % de su imagen (igual que la
- *        imagen control no cuenta para la paciente); quedan en gris "Control negativo (ROI)" y el 07 las
- *        deja fuera. El resto de la imagen se mide normal y SI cuenta para su paciente.
- *      - Si agregas o cambias un ROI, la siguiente corrida lo detecta y recalibra sola. Si ya habia una
- *        calibracion vigente y el ROI esta en una imagen que se procesa tarde, pon RECALIBRAR_AHORA = true.
- *      - Marcadores INMUNES (CD161, CD16...) no se calibran con control (usan su 'umbral'): el ROI se excluye
- *        de los % y el log dice cuantas celulas del ROI salen positivas y el p95 sugerido como umbral.
- *  Escribe por imagen: medidas pos_* en cada celula, resultados "<MARCADOR> <clase>: ..." en la
- *  imagen y positividad/<imagen>__config.txt (lo usa el 07).
- *  Orden: 00 -> 01..05 (modelo) -> 06 (Run for project) -> 07 -> python 08 -> python 09
- * =============================================================================
- */
 import qupath.lib.objects.classes.PathClass
 import qupath.lib.objects.PathObjects
 import qupath.lib.common.ColorTools
@@ -64,51 +9,15 @@ import qupath.lib.images.servers.TransformedServerBuilder
 import qupath.lib.analysis.features.ObjectMeasurements
 import qupath.lib.images.ImageData
 
-// =============================================================================
-//  >>> UNICA LINEA QUE CAMBIAS <<<   CD16 | CD56 | CD161 | CD4 | CD8 | LAG3 | TIM3 | FOXP3 | CTLA4 | PD1 | CD28 | CD25 | CD16EVAL | PODN | MICA | IL22RA2 | S100B
 def MARCADOR = "MICA"
-// =============================================================================
 
-// -----------------------------------------------------------------------------
-//  PRESETS. Para agregar un marcador: copia una linea y cambia valores.
-//   tipo       : "inmune" (pos/neg) | "molecular" (0/1+/2+/3+)
-//   h, d, bg   : vectores Hematoxilina / DAB y fondo RGB (MISMOS que en el 00)
-//   comp       : compartimento principal: "celula" | "citoplasma" | "nucleo" | "membrana"
-//   umbral     : inmune -> un valor (DAB mean >= umbral = positiva)
-//   MOLECULARES: un juego de umbrales [1+, 2+, 3+] POR COMPARTIMENTO (DAB media del compartimento):
-//     umbrales_nucleo     : DAB media del NUCLEO       -> pos_nivel_nucleo
-//     umbrales_citoplasma : DAB media del CITOPLASMA   -> pos_nivel_citoplasma
-//     umbrales_celula     : DAB media de la CELULA COMPLETA (nucleo + citoplasma) -> pos_nivel_celula
-//     (el compartimento 'comp' es el PRINCIPAL: colorea la celula y va en pos_nivel)
-//     (compatibilidad: si un preset trae solo 'umbrales: [..]', vale para los tres compartimentos)
-//   membrana   : true = mide cobertura de membrana (positiva / negativa) y la reporta, con:
-//     memb_umbral     : DAB minimo de un PIXEL del anillo de membrana para contarlo como tenido
-//     memb_cobertura  : membrana+ si >= esta fraccion del anillo esta tenida (0.05 = 5 %)
-//     memb_banda      : grosor del anillo de membrana en px
-//   calibrado  : false = valores de partida: revisa la sugerencia Otsu del log
-//   calibrar_con_control : true (por defecto en TODOS los moleculares) = fondo medido en cada imagen +
-//                          umbrales calculados con la imagen
-//                          "control_N" (calibracion automatica de este mismo script).
-//
-//  MV12.3 -- DE DONDE SALEN LOS VECTORES Y LOS UMBRALES
-//   INMUNES (normalizados con Macenko por el 000): usa los vectores que imprime el 000
-//     (objetivo_macenko_<MARCADOR>.json en la carpeta _Ajustada): todas las imagenes normalizadas
-//     tienen esos vectores. Calibra el 'umbral' SOBRE las imagenes normalizadas. Si cambias el
-//     umbral, cambialo tambien en UMBRAL_POSITIVIDAD_INMUNE de ts_common (reglas DAB del 04/04m).
-//   MOLECULARES (sin normalizar): vectores de control estimados en QuPath (Analyze > Estimate
-//     stain vectors) en 2-3 imagenes con 3+, los MISMOS que en el PRESET del 00. El fondo se mide en
-//     cada imagen y los umbrales [1+, 2+, 3+] salen del CONTROL NEGATIVO de cada proyecto (calibracion automatica):
-//     una imagen con "control_N" o "Negativo" en el nombre. Si cambias los vectores, se recalibra solo.
-// -----------------------------------------------------------------------------
 def PRESETS = [
-    // --- inmunes (positivo / negativo) ---
     'CD16'   : [tipo: 'inmune', h: [0.685, 0.701, 0.2], d: [0.229, 0.551, 0.803], bg: [239, 232, 232],
                 comp: 'celula', umbral: 0.10, membrana: false, calibrado: true],
     'CD56'   : [tipo: 'inmune', h: [0.685, 0.701, 0.2], d: [0.229, 0.551, 0.803], bg: [239, 232, 232],
                 comp: 'celula', umbral: 0.10, membrana: false, calibrado: false],
     'CD161'  : [tipo: 'inmune', h: [0.711, 0.668, 0.22], d: [0.442, 0.687, 0.576], bg: [233, 222, 229],
                 comp: 'celula', umbral: 0.10, membrana: false, calibrado: false],
-    // inmunes nuevos: vectores y umbral de CD16 como punto de partida (calibrado: false)
     'CD4'    : [tipo: 'inmune', h: [0.685, 0.701, 0.2], d: [0.229, 0.551, 0.803], bg: [239, 232, 232],
                 comp: 'celula', umbral: 0.10, membrana: false, calibrado: false],
     'CD8'    : [tipo: 'inmune', h: [0.685, 0.701, 0.2], d: [0.229, 0.551, 0.803], bg: [239, 232, 232],
@@ -118,25 +27,17 @@ def PRESETS = [
     'TIM3'   : [tipo: 'inmune', h: [0.685, 0.701, 0.2], d: [0.229, 0.551, 0.803], bg: [239, 232, 232],
                 comp: 'celula', umbral: 0.10, membrana: false, calibrado: false],
     'FOXP3'  : [tipo: 'inmune', h: [0.7119, 0.6613, 0.2364], d: [0.2116, 0.5824, 0.7848], bg: [247, 242, 243],
-                comp: 'celula', umbral: 0.10, membrana: false, calibrado: false],   // tincion NUCLEAR
+                comp: 'celula', umbral: 0.10, membrana: false, calibrado: false],
     'CTLA4'  : [tipo: 'inmune', h: [0.685, 0.701, 0.2], d: [0.229, 0.551, 0.803], bg: [239, 232, 232],
                 comp: 'celula', umbral: 0.10, membrana: false, calibrado: false],
-    // PD1: vectores que imprimio el 000 (Output_PD1_Ajustada/objetivo_macenko_PD1.json); los MISMOS que en el 00
     'PD1'    : [tipo: 'inmune', h: [0.7119, 0.6613, 0.2364], d: [0.2289, 0.5508, 0.8027], bg: [247, 242, 243],
                 comp: 'celula', umbral: 0.10, membrana: false, calibrado: false],
-    // CD28 y CD25 (membrana/citoplasma -> celula completa): vectores de CD16 como punto de partida;
-    // reemplazalos por los que imprime el 000 (los MISMOS que en el preset del 00)
     'CD28'   : [tipo: 'inmune', h: [0.685, 0.701, 0.2], d: [0.229, 0.551, 0.803], bg: [239, 232, 232],
                 comp: 'celula', umbral: 0.10, membrana: false, calibrado: false],
     'CD25'   : [tipo: 'inmune', h: [0.685, 0.701, 0.2], d: [0.229, 0.551, 0.803], bg: [239, 232, 232],
                 comp: 'celula', umbral: 0.10, membrana: false, calibrado: false],
-    // CD16EVAL = CD16 de EVALUACION (marcador aparte; el preset 'CD16' es el del entrenamiento y NO se toca).
-    // Vectores de CD16 como punto de partida -> reemplazalos por los que imprime el 000 (los MISMOS que en el 00)
     'CD16EVAL': [tipo: 'inmune', h: [0.7119, 0.6613, 0.2364], d: [0.209, 0.5533, 0.8063], bg: [247, 242, 243],
                 comp: 'celula', umbral: 0.10, membrana: false, calibrado: false],
-    // --- moleculares (0 / 1+ / 2+ / 3+) ---   umbrales [1+, 2+, 3+] de DAB media por compartimento
-    // TODOS con calibrar_con_control: true -> fondo propio de cada imagen + umbrales del control negativo (calibracion automatica);
-    // los umbrales escritos aqui quedan solo de RESPALDO (no se usan mientras exista la calibracion)
     'PODN'   : [tipo: 'molecular', h: [0.728, 0.627, 0.276],
                 d: [0.25, 0.471, 0.846], bg: [233,232, 238],
                 comp: 'citoplasma',
@@ -153,12 +54,11 @@ def PRESETS = [
                 umbrales_celula:     [0.07, 0.10, 0.14],
                 membrana: false, calibrado: true,
                 calibrar_con_control: true],
-    // MICA: vectores y umbrales del proyecto MICA ANTERIOR (misma escala de DAB que la positividad previa)
     'MICA'   : [tipo: 'molecular', h: [0.943, 0.301, 0.139], d: [0.31, 0.472, 0.825], bg: [226, 220, 205],
                 comp: 'citoplasma',
-                umbrales_nucleo:     [0.0008, 0.005, 0.03],     // U_NUC_DEBIL, U_NUC_MOD, U_NUC_FUERTE
-                umbrales_citoplasma: [0.0008, 0.005, 0.03],     // U_CITO_DEBIL, U_CITO_MOD, U_CITO_FUERTE
-                umbrales_celula:     [0.0008, 0.005, 0.03],     // celula completa (no estaba en el script anterior)
+                umbrales_nucleo:     [0.0008, 0.005, 0.03],
+                umbrales_citoplasma: [0.0008, 0.005, 0.03],
+                umbrales_celula:     [0.0008, 0.005, 0.03],
                 membrana: true, memb_umbral: 0.05, memb_cobertura: 0.05, memb_banda: 2.0,
                 calibrado: true,
                 calibrar_con_control: true],
@@ -171,70 +71,56 @@ def PRESETS = [
                 calibrar_con_control: true],
 ]
 
-// --- Membrana: valores POR DEFECTO, solo si el preset no trae memb_umbral / memb_cobertura / memb_banda ---
-double BANDA_MEMB_PX = 2.0      // grosor del anillo de membrana (px)
-double DAB_MEMB_THR  = 0.10     // DAB minimo de un pixel de membrana "tenido"
-double COBERTURA_POS = 0.30     // membrana+ si >= 30% del anillo esta tenido
-boolean DIBUJAR_MEMBRANA = false // anillos negros en membrana+ (crea muchas anotaciones)
+double BANDA_MEMB_PX = 2.0
+double DAB_MEMB_THR  = 0.10
+double COBERTURA_POS = 0.30
+boolean DIBUJAR_MEMBRANA = false
 
-// --- TODOS LOS MOLECULARES (calibrar_con_control: true): fondo propio + calibracion automatica ---
-boolean FONDO_POR_IMAGEN     = true    // fondo (blanco) medido en el vidrio de CADA imagen (vectores: los del preset)
-double  FRACCION_VIDRIO      = 0.94    // pixel = vidrio si R, G y B >= 94 % de su percentil 99
-double  MIN_FRAC_VIDRIO      = 0.01    // con < 1 % de vidrio se usa el fondo que dejo el 00
-boolean CALIBRAR_CON_CONTROL = true    // false = usa los umbrales escritos en el preset (sin calibrar)
-boolean CALIBRAR_AUTOMATICO  = true    // mide todo el proyecto y calibra cuando falta o cambio la calibracion
-boolean RECALIBRAR_AHORA     = false   // true = fuerza a medir todo y recalibrar en esta corrida (luego regresalo a false)
-def PATRON_CONTROL = ~/(?i)(control[_\- ]?n(eg(ativo)?)?|negativo|ctrl[_\- ]?neg)(?![a-z])/   // CONTROL NEGATIVO: nombre con "control_N" o "Negativo" (p. ej. NA4_MICA_Negativo_BC271_10X_4.jpg)
-// --- v5.2: ROI "Negativo" dentro de una imagen cualquiera ---
-String  USAR_ROI_NEGATIVO        = 'si_no_hay_imagen'   // 'si_no_hay_imagen' | 'siempre' (imagen control + ROI) | 'nunca'
-def     PATRON_ROI_NEGATIVO      = PATRON_CONTROL       // NOMBRE o CLASE de la anotacion: "Negativo", "Control_N", "Ctrl neg"
-boolean EXCLUIR_ROI_DE_RESULTADOS = true                // celulas del ROI = control: no cuentan en los % de su imagen
-// --- INMUNES: positividad con el umbral calibrado por el 04m (umbral_inmune_<MARCADOR>_calibrado.txt) ---
-boolean USAR_UMBRAL_INMUNE_CALIBRADO = true             // false = siempre el 'umbral' del preset
-// --- Calibracion (lo que antes hacia el 06b) ---
+boolean FONDO_POR_IMAGEN     = true
+double  FRACCION_VIDRIO      = 0.94
+double  MIN_FRAC_VIDRIO      = 0.01
+boolean CALIBRAR_CON_CONTROL = true
+boolean CALIBRAR_AUTOMATICO  = true
+boolean RECALIBRAR_AHORA     = false
+def PATRON_CONTROL = ~/(?i)(control[_\- ]?n(eg(ativo)?)?|negativo|ctrl[_\- ]?neg)(?![a-z])/
+String  USAR_ROI_NEGATIVO        = 'si_no_hay_imagen'
+def     PATRON_ROI_NEGATIVO      = PATRON_CONTROL
+boolean EXCLUIR_ROI_DE_RESULTADOS = true
+boolean USAR_UMBRAL_INMUNE_CALIBRADO = true
 def CAL_CFG = [
-    PERCENTIL_NEGATIVO   : 95d,           // 1+ = percentil del control negativo (99 = mas estricto)
-    METODO_ESCALA        : 'poblaciones', // 'poblaciones' (por defecto) | 'rangos' | 'porcentajes'
-    PERCENTIL_TOPE       : 99d,           // 'rangos': tope = p99 de las tumorales de cada lote -> mediana entre lotes
+    PERCENTIL_NEGATIVO   : 95d,
+    METODO_ESCALA        : 'poblaciones',
+    PERCENTIL_TOPE       : 99d,
     MIN_LOTES_TOPE       : 3,
-    PERCENTIL_2MAS       : 50d,           // 'porcentajes': 2+ entre las tumorales positivas
-    PERCENTIL_3MAS       : 85d,           // 'porcentajes': 3+
-    UMBRAL_1MAS_POR_CLASE: true,          // 1+ propio de Tumor, Estroma e Infiltrante
+    PERCENTIL_2MAS       : 50d,
+    PERCENTIL_3MAS       : 85d,
+    UMBRAL_1MAS_POR_CLASE: true,
     MIN_CEL_CONTROL_CLASE: 150,
-    CLASES_ESCALA        : ['Tumor'],     // celulas que definen 2+ y 3+
-    MAX_CEL_POR_PACIENTE : 1500,          // mismo peso por paciente
+    CLASES_ESCALA        : ['Tumor'],
+    MAX_CEL_POR_PACIENTE : 1500,
     CORREGIR_FONDO_POR_LOTE: true,
-    CUANTIL_FONDO        : 5d,            // percentil del estroma = piso del lote
+    CUANTIL_FONDO        : 5d,
     MIN_CEL_ESTROMA_LOTE : 500,
-    PATRON_LOTE          : '^([A-Za-z]+[0-9]+)[_ -]',   // lote = inicio del nombre (NA4_, NA12_); sin lote reconocible -> no se corrige
-    PATRON_PACIENTE      : ~/(?i)(BC\d{3,})/,           // el mismo del 07
+    PATRON_LOTE          : '^([A-Za-z]+[0-9]+)[_ -]',
+    PATRON_PACIENTE      : ~/(?i)(BC\d{3,})/,
     MIN_TUMOR_IMAGEN     : 200,
     DISCREPANCIA_OD      : 0.03d,
     DISCREPANCIA_PCT     : 30d,
     MIN_CEL_CONTROL      : 200,
 ]
 
-// --- Infiltrantes: evaluables solo en imagenes de nidos cohesivos ---
-double INDICE_ANIDAMIENTO_MIN = 0.55   // igual que INFILTRANTE_INDICE_MIN de ts_common
-// MV12: si 05 guardo 'infiltrantes_evaluable_img' (decidido por el PERFIL de la imagen),
-// manda eso; el indice de anidamiento solo se usa con predicciones anteriores a MV12.
+double INDICE_ANIDAMIENTO_MIN = 0.55
 
-// --- Visual ---
 boolean COLOREAR = true
-// Paletas por clase: [Negativa, 1+, 2+, 3+] (inmune: Negativa = [0], Positiva = [3])
-// INFILTRANTES: positiva o negativa con el umbral BAJO (1+) del compartimento principal (en inmunes, su umbral)
-def COLOR_INFILTRANTE_NEG = [215, 195, 240]    // morado claro
-def COLOR_INFILTRANTE_POS = [170, 0, 255]      // morado intenso y brillante
+def COLOR_INFILTRANTE_NEG = [215, 195, 240]
+def COLOR_INFILTRANTE_POS = [170, 0, 255]
 def PALETAS = [
     'Tumor'      : [[120, 120, 210], [250, 220, 70], [240, 150, 40], [214, 64, 48]],
-    'Estroma'    : [[185, 225, 215], [110, 200, 175], [0, 168, 138], [0, 105, 85]],      // MV13_5P: verde azulado
-    'Infiltrante': [[215, 195, 240], [175, 130, 230], [123, 0, 212], [75, 0, 135]],     // MV13_5P: violeta
+    'Estroma'    : [[185, 225, 215], [110, 200, 175], [0, 168, 138], [0, 105, 85]],
+    'Infiltrante': [[215, 195, 240], [175, 130, 230], [123, 0, 212], [75, 0, 135]],
     'Incierto'   : [[190, 190, 190], [170, 170, 150], [150, 150, 130], [120, 120, 110]],
 ]
-// -----------------------------------------------------------------------------
 
-// MV13_5P: proyecto de CD16 de EVALUACION (carpeta Output_CD16EVAL / Output_CD16_Evaluación) -> marcador CD16EVAL.
-// El preset 'CD16' es el del ENTRENAMIENTO y no se usa para la evaluacion.
 def esCarpetaCD16Eval = { String ruta ->
     (ruta ?: '').split(/[\\\/]+/).any { String parte ->
         String n = java.text.Normalizer.normalize(parte, java.text.Normalizer.Form.NFD).replaceAll(/\p{M}/, '')
@@ -254,7 +140,6 @@ if (ES_CD16EVAL && MARCADOR != 'CD16EVAL') {
 def P = PRESETS[MARCADOR]
 if (P == null) { print "ERROR: marcador '${MARCADOR}' no esta en PRESETS: ${PRESETS.keySet()}"; return }
 boolean INMUNE = (P.tipo == 'inmune')
-// ---- umbrales por compartimento (moleculares) y membrana del preset ----
 def U = [:]
 if (!INMUNE) {
     for (k in ['nucleo', 'citoplasma', 'celula']) {
@@ -270,13 +155,11 @@ if (P.containsKey('memb_umbral')) DAB_MEMB_THR = P.memb_umbral as double
 if (P.containsKey('memb_cobertura')) COBERTURA_POS = P.memb_cobertura as double
 if (P.containsKey('memb_banda')) BANDA_MEMB_PX = P.memb_banda as double
 
-// ---- imagen actual ----
 def dirPosBase = buildFilePath(PROJECT_BASE_DIR ?: System.getProperty("user.home"), "positividad"); mkdirs(dirPosBase)
 def fCal = new File(dirPosBase, "umbrales_${MARCADOR}_calibrados.txt")
-boolean CALIB_MARCADOR = !INMUNE && P.calibrar_con_control != false     // todos los moleculares (salvo false explicito)
+boolean CALIB_MARCADOR = !INMUNE && P.calibrar_con_control != false
 boolean USA_CAL = CALIB_MARCADOR && CALIBRAR_CON_CONTROL
 String umbralesFuente = 'preset'
-// ---- umbral de positividad inmune calibrado por el 04m con el control negativo (solo positividad) ----
 def umbralFijoPreset = P.umbral
 if (INMUNE && USAR_UMBRAL_INMUNE_CALIBRADO) {
     def fU = new File(buildFilePath(PROJECT_BASE_DIR ?: System.getProperty("user.home"), "umbral_inmune_${MARCADOR}_calibrado.txt"))
@@ -294,7 +177,7 @@ if (INMUNE && USAR_UMBRAL_INMUNE_CALIBRADO) {
         } catch (Throwable e) { print "AVISO: no pude leer ${fU.getName()}: ${e.getMessage()} (queda el umbral del preset)" }
     }
 }
-def CAL = null                     // calibracion completa (1+ por clase, fondo por lote, medianas del control)
+def CAL = null
 
 def imageData = getCurrentImageData()
 if (imageData == null) { print "Sin imagen activa."; return }
@@ -307,9 +190,8 @@ def OPC = [calib: CALIB_MARCADOR, fondoPorImagen: FONDO_POR_IMAGEN, fraccionVidr
            bandaMemb: BANDA_MEMB_PX, qMemb: 1.0d - COBERTURA_POS,
            patronRoi: (USAR_ROI_NEGATIVO == 'nunca' ? null : PATRON_ROI_NEGATIVO)]
 long t0 = System.currentTimeMillis()
-def med = medirImagen(imageData, nombreImg, P, MARCADOR, OPC)       // fija los vectores + fondo y mide DAB por celula
+def med = medirImagen(imageData, nombreImg, P, MARCADOR, OPC)
 
-// ---- calibracion automatica (moleculares) ----
 if (USA_CAL) {
     def dirCal = new File(dirPosBase, "calibracion"); dirCal.mkdirs()
     def fDump = new File(dirCal, "${nombreImg}__dab_${MARCADOR}.csv")
@@ -327,8 +209,7 @@ if (USA_CAL) {
     if (!vigente && CALIBRAR_AUTOMATICO) {
         def faltan = entradas.findAll { e -> String nm = limpiarNombre(e.getImageName())
             def fd = new File(dirCal, "${nm}__dab_${MARCADOR}.csv")
-            nm != nombreImg && (RECALIBRAR_AHORA || !fd.exists() || leerFirma(fd) == null || !mismosVectores(fd, P)) }     // sin firma = version anterior; otros vectores = medir de nuevo
-        // v5.2: sin imagen control completa (o modo 'siempre') -> buscar anotaciones "Negativo" en las demas imagenes
+            nm != nombreImg && (RECALIBRAR_AHORA || !fd.exists() || leerFirma(fd) == null || !mismosVectores(fd, P)) }
         boolean hayImagenControl = nombres.any { (it =~ PATRON_CONTROL).find() }
         if (OPC.patronRoi != null && (USAR_ROI_NEGATIVO == 'siempre' || !hayImagenControl)) {
             def otras = entradas.findAll { e -> !(e in faltan) && limpiarNombre(e.getImageName()) != nombreImg }
@@ -371,7 +252,6 @@ if (USA_CAL) {
             print "[${nombreImg}] NO se clasifica: la calibracion no se pudo hacer (revisa el mensaje de arriba)."
             return
         }
-        // imagenes que ya tenian resultados con una calibracion ANTERIOR
         String idNuevo = fCal.lastModified().toString()
         def viejas = (new File(dirPosBase).listFiles() ?: []).findAll { it.getName().endsWith("__config.txt") }.findAll { f ->
             def l = f.readLines("UTF-8"); l.contains("marcador=${MARCADOR}".toString()) && !l.contains("calibracion_id=${idNuevo}".toString()) &&
@@ -384,10 +264,8 @@ if (USA_CAL) {
     }
 }
 
-// ---- umbrales calibrados ----
 if (USA_CAL && fCal.exists()) {
     try {
-        // archivo de texto clave=valor (QuPath no trae groovy.json); listas separadas por ';'
         def cal = [:]
         fCal.readLines("UTF-8").each { l ->
             if (l.startsWith("#")) return
@@ -417,9 +295,8 @@ if (USA_CAL && fCal.exists()) {
     } catch (Throwable e) { print "AVISO: no pude leer ${fCal.getName()}: ${e.getMessage()}" }
 }
 
-// ---------------- 1+ por clase, fondo del lote y medianas del control (de la calibracion) ----------------
 def COMPS3 = ['nucleo', 'citoplasma', 'celula']
-def U1C = [:]; COMPS3.each { U1C[it] = [:] }          // comp -> clase -> 1+
+def U1C = [:]; COMPS3.each { U1C[it] = [:] }
 def CTRL_MED = [:]; COMPS3.each { CTRL_MED[it] = [:] }
 def OFF = ['nucleo': 0d, 'citoplasma': 0d, 'celula': 0d, 'membrana': 0d]
 String loteImg = '', fondoLoteFuente = 'sin correccion'
@@ -431,7 +308,7 @@ if (CAL != null) {
     } }
     if (CAL.fondo_por_lote == 'true' && CAL.patron_lote) {
         def mL = java.util.regex.Pattern.compile(CAL.patron_lote.toString()).matcher(nombreImg)
-        loteImg = mL.find() ? mL.group(1).toUpperCase() : 'SIN_LOTE'                 // misma regla que la calibracion
+        loteImg = mL.find() ? mL.group(1).toUpperCase() : 'SIN_LOTE'
         if (loteImg != 'SIN_LOTE' && ((CAL.patron_paciente && loteImg ==~ java.util.regex.Pattern.compile(CAL.patron_paciente.toString()))
                 || loteImg.equalsIgnoreCase(MARCADOR))) loteImg = 'SIN_LOTE'
 
@@ -447,10 +324,9 @@ if (CAL != null) {
         }
     }
 }
-if (P.membrana && OFF.membrana > 0) DAB_MEMB_THR = DAB_MEMB_THR + OFF.membrana     // mismo fondo restado al pixel de membrana
+if (P.membrana && OFF.membrana > 0) DAB_MEMB_THR = DAB_MEMB_THR + OFF.membrana
 def corr = { double v, String k -> Double.isNaN(v) ? v : v - (OFF[k] ?: 0d) }
 
-// ---------------- datos de la medicion ----------------
 def server = imageData.getServer()
 def bgUsado = med.bgUsado; String bgFuente = med.bgFuente; double fracVidrio = med.fracVidrio; double dabVidrio = med.dabVidrio
 def json = med.json
@@ -464,8 +340,6 @@ def N_NUC  = ['Nucleus: DAB: Mean', 'Nucleus: DAB OD mean']
 def N_CITO = ['Cytoplasm: DAB: Mean', 'Cytoplasm: DAB OD mean']
 def N_CEL  = ['Cell: DAB: Mean', 'Cell: DAB OD mean']
 def N_MEM  = ['Membrane: DAB: Mean']
-// ---------------- niveles ----------------
-// -1 = sin medicion (NaN): no cuenta ni como positiva ni como negativa
 def nivel = { double v, List u = null, String comp = null, String clase = null ->
     if (Double.isNaN(v)) return -1
     if (INMUNE) return v >= P.umbral ? 1 : 0
@@ -473,7 +347,7 @@ def nivel = { double v, List u = null, String comp = null, String clase = null -
     double t1 = (comp != null && clase != null && U1C[comp]?.get(clase) != null) ? (double) U1C[comp][clase] : (double) t[0]
     return v >= t[2] ? 3 : v >= t[1] ? 2 : v >= t1 ? 1 : 0
 }
-def COMP_P = P.comp in COMPS3 ? P.comp : 'celula'      // membrana como principal: fondo y 1+ de celula completa
+def COMP_P = P.comp in COMPS3 ? P.comp : 'celula'
 def valorPrincipal = { c ->
     switch (P.comp) {
         case 'nucleo': return leer(c, N_NUC)
@@ -483,7 +357,6 @@ def valorPrincipal = { c ->
     }
 }
 
-// limpia anillos de corridas previas
 def C_MEMB = PathClass.fromString("Membrana+ (negro)", ColorTools.packRGB(0, 0, 0))
 def viejos = getAnnotationObjects().findAll { it.getPathClass() == C_MEMB || it.getPathClass()?.toString() == "MembranaPos_borde" }
 if (!viejos.isEmpty()) removeObjects(viejos, false)
@@ -491,17 +364,16 @@ if (!viejos.isEmpty()) removeObjects(viejos, false)
 def ESTRATOS = ['Todas', 'Tumor', 'Estroma', 'Infiltrante', 'Incierto']
 def cuentas = [:]; ESTRATOS.each { cuentas[it] = new int[4] }
 def cuentasComp = [:]; ['nucleo', 'citoplasma', 'celula'].each { k -> cuentasComp[k] = [:]; ESTRATOS.each { cuentasComp[k][it] = new int[4] } }
-def memC = [:]; ESTRATOS.each { memC[it] = new int[2] }      // [membrana+, evaluadas]
+def memC = [:]; ESTRATOS.each { memC[it] = new int[2] }
 def anillos = []
 def valoresPrincipal = []
 def indices = []
 def evalPerfil = []; def codPerfil = []
 int nMemPos = 0, nSinMedir = 0
 def netos = [:]; ['Todas', 'Tumor', 'Estroma', 'Infiltrante'].each { e -> netos[e] = [:]; COMPS3.each { k -> netos[e][k] = [] } }
-// v5.2: celulas dentro de ROI 'Negativo'
 def C_ROI_NEG = [110, 110, 110]
 int nRoi = med.enRoi?.size() ?: 0, nRoiExcl = 0
-def roiCrudo = [:]; ['Tumor', 'Estroma', 'Infiltrante', 'Incierto', 'Otros'].each { roiCrudo[it] = [] }   // valor principal SIN fondo de lote
+def roiCrudo = [:]; ['Tumor', 'Estroma', 'Infiltrante', 'Incierto', 'Otros'].each { roiCrudo[it] = [] }
 for (c in celulas) {
     def est = claseDe(c)
     def ml = c.getMeasurementList()
@@ -511,7 +383,7 @@ for (c in celulas) {
     ml.put('pos_roi_negativo', enRoiNeg ? 1.0d : 0.0d)
     if (enRoiNeg) {
         double crudo = valorPrincipal(c); if (!Double.isNaN(crudo)) (roiCrudo.containsKey(est) ? roiCrudo[est] : roiCrudo['Otros']) << crudo
-        if (EXCLUIR_ROI_DE_RESULTADOS) {          // control: sin nivel (NaN) -> no cuenta aqui ni en el 07
+        if (EXCLUIR_ROI_DE_RESULTADOS) {
             ['pos_nivel', 'pos_positiva', 'pos_nivel_nucleo', 'pos_nivel_citoplasma', 'pos_nivel_celula',
              'pos_membrana_q', 'pos_membrana_positiva'].each { ml.put(it, Double.NaN) }
             ml.put('pos_es_inmune', INMUNE ? 1.0d : 0.0d)
@@ -523,7 +395,7 @@ for (c in celulas) {
         }
     }
     if (!Double.isNaN(vP)) valoresPrincipal << vP
-    if (!INMUNE && CAL != null) {          // DAB neto = DAB (sin fondo del lote) - mediana del control de la misma clase
+    if (!INMUNE && CAL != null) {
         def vals = ['nucleo': vN, 'citoplasma': vC, 'celula': vT]
         COMPS3.each { k -> double md = (CTRL_MED[k][est] ?: CTRL_MED[k]['Tumor'] ?: 0d) as double
             if (!Double.isNaN(vals[k]) && est in netos.keySet()) { netos[est][k] << vals[k] - md; netos['Todas'][k] << vals[k] - md } }
@@ -533,12 +405,12 @@ for (c in celulas) {
     def pcod = ml.get('perfil_codigo_img'); if (pcod != null && !Double.isNaN(pcod)) codPerfil << pcod
     int niv = nivel(vP, null, COMP_P, est)
     boolean rescatada = (ml.get('Rescatada DAB') ?: 0.0d) > 0.5
-    if (INMUNE && rescatada) niv = 1           // DAB tan intenso que tapo el nucleo
+    if (INMUNE && rescatada) niv = 1
     int memPos = -1
     if (P.membrana) {
         def r = membRes.get(c)
         if (r != null && !Double.isNaN(r[1] as double)) try {
-            memPos = (r[1] as double) >= DAB_MEMB_THR ? 1 : 0     // cuantil del anillo >= corte  <=>  cobertura >= COBERTURA_POS
+            memPos = (r[1] as double) >= DAB_MEMB_THR ? 1 : 0
             ml.put('pos_membrana_q', r[1] as double); ml.put('pos_membrana_positiva', (double) memPos)
             if (memPos == 1) {
                 nMemPos++
@@ -549,7 +421,7 @@ for (c in celulas) {
             }
         } catch (Exception e) {}
     }
-    def aNum = { int x -> x < 0 ? Double.NaN : (double) x }      // NaN = sin medicion (el 07 la deja fuera)
+    def aNum = { int x -> x < 0 ? Double.NaN : (double) x }
     def nvs = INMUNE ? [:] : ['nucleo': nivel(vN, U['nucleo'], 'nucleo', est), 'citoplasma': nivel(vC, U['citoplasma'], 'citoplasma', est),
                               'celula': nivel(vT, U['celula'], 'celula', est)]
     ml.put('pos_nivel', aNum(niv))
@@ -566,7 +438,6 @@ for (c in celulas) {
         memC['Todas'][0] += memPos; memC['Todas'][1]++
         if (est in ESTRATOS) { memC[est][0] += memPos; memC[est][1]++ }
     }
-    // leyenda + color
     String ley = niv < 0 ? "sin medicion" : INMUNE ? (niv >= 1 ? "${MARCADOR}+" : "${MARCADOR}-") :
                  (est == 'Infiltrante' ? (niv >= 1 ? "positiva" : "negativa") : (niv == 0 ? "Negativa" : "${niv}+"))
     c.setName("${est == 'Otros' ? '' : est + ' '}${ley}".toString())
@@ -580,19 +451,17 @@ for (c in celulas) {
 if (!anillos.isEmpty()) addObjects(anillos)
 fireHierarchyUpdate()
 
-// ---------------- infiltrantes evaluables ----------------
 double indiceMed = Double.NaN
 if (!indices.isEmpty()) { indices.sort(); indiceMed = indices[(int) (indices.size() / 2)] }
 int nInf = cuentas['Infiltrante'].sum()
 boolean evaluable
-if (!evalPerfil.isEmpty())      evaluable = (evalPerfil.sum() / evalPerfil.size()) >= 0.5      // MV12: por perfil
-else if (!Double.isNaN(indiceMed)) evaluable = indiceMed >= INDICE_ANIDAMIENTO_MIN           // MV11
+if (!evalPerfil.isEmpty())      evaluable = (evalPerfil.sum() / evalPerfil.size()) >= 0.5
+else if (!Double.isNaN(indiceMed)) evaluable = indiceMed >= INDICE_ANIDAMIENTO_MIN
 else                            evaluable = nInf > 0
 def NOMBRES_PERFIL = [0: "sin perfil", 1: "P1_nidos_cohesivos", 2: "P2_nidos_pequenos_cordones",
                       3: "P3_solido_mixto", 4: "P4_celulas_pequenas_dispersas", 5: "P5_celulas_grandes_dispersas"]
 String perfilImg = codPerfil.isEmpty() ? "" : (NOMBRES_PERFIL[(int) Math.round(codPerfil.sort()[(int) (codPerfil.size() / 2)])] ?: "")
 
-// ---------------- Otsu (sugerencia de calibracion) ----------------
 double otsu = Double.NaN
 if (valoresPrincipal.size() > 50) {
     def s = valoresPrincipal.sort(false)
@@ -613,13 +482,6 @@ if (valoresPrincipal.size() > 50) {
     }
 }
 
-// ---------------- RESULTADOS EN LA IMAGEN (panel de medidas de la imagen en QuPath) ----------------
-// Se ven con la imagen seleccionada (pestana Annotations o Hierarchy > Image, sin ninguna anotacion
-// seleccionada). Se llaman "<MARCADOR> <clase>: ..." (p. ej. "MICA Tumor: H-score (citoplasma)") y se
-// reemplazan en cada corrida del 06. Incierto: solo N de celulas y % del total.
-// Moleculares (Todas, Tumor, Estroma, Infiltrante): N, % positivas / negativas, % 1+ / 2+ / 3+, H-score y Allred del compartimento principal
-// + % positivas y H-score de nucleo, citoplasma y celula completa (+ % membrana+ si se mide).
-// Inmunes: N, N positivas, % positivas y % negativas.
 def metr = { int[] k ->
     int n = k[0] + k[1] + k[2] + k[3]
     if (n == 0) return null
@@ -636,7 +498,7 @@ try {
     def mlR = raiz.getMeasurementList()
     def nombresR = []
     try { nombresR = mlR.getNames() } catch (Throwable e) { try { nombresR = mlR.getMeasurementNames() } catch (Throwable e2) {} }
-    def patronR = ~/^(Pos )?\S+ (Todas|Tumor|Estroma|Infiltrante|Incierto): .*/      // las de corridas anteriores del 06
+    def patronR = ~/^(Pos )?\S+ (Todas|Tumor|Estroma|Infiltrante|Incierto): .*/
     def viejasR = nombresR.findAll { it ==~ patronR } as String[]
     if (viejasR.length > 0) {
         try { mlR.removeAll(viejasR) } catch (Throwable e) {
@@ -647,14 +509,13 @@ try {
     def NOMBRE_COMP = ['nucleo': 'nucleo', 'citoplasma': 'citoplasma', 'celula': 'celula completa', 'membrana': 'membrana']
     ESTRATOS.each { e ->
         String pre = "${MARCADOR} ${NOMBRE_CLASE[e]}: "
-        if (e == 'Incierto') {                  // Incierto: solo cuantas y que % del total
+        if (e == 'Incierto') {
             int nI = cuentas['Incierto'].sum(), nTot = cuentas['Todas'].sum()
             mlR.put(pre + "N celulas", (double) nI)
             mlR.put(pre + "% del total de celulas", nTot > 0 ? Math.round(10000.0 * nI / nTot) / 100.0d : 0.0d)
             return
         }
         if (e == 'Infiltrante') mlR.put(pre + "evaluable (1 = si)", evaluable ? 1.0d : 0.0d)
-        // infiltrantes: N, positivas y negativas SIEMPRE (aunque la imagen no sea evaluable; ver "evaluable")
         def m = metr(cuentas[e])
         if (m == null) { mlR.put(pre + "N celulas", 0.0d); return }
         mlR.put(pre + "N celulas", (double) m.n)
@@ -662,7 +523,7 @@ try {
         String cp = INMUNE ? "" : " (${NOMBRE_COMP[P.comp]})"
         mlR.put(pre + "% positivas" + cp, m.pos)
         mlR.put(pre + "% negativas" + cp, m.neg)
-        if (e == 'Infiltrante' && (!INMUNE || !evaluable)) {     // infiltrantes: solo positiva / negativa (umbral bajo)
+        if (e == 'Infiltrante' && (!INMUNE || !evaluable)) {
             if (P.membrana && memC[e][1] > 0)
                 mlR.put(pre + "% membrana+", Math.round(10000.0 * memC[e][0] / (double) memC[e][1]) / 100.0d)
             if (!INMUNE && CAL != null && netos[e] != null) { def l = netos[e][COMP_P]; if (l.size() > 0) { l.sort()
@@ -695,7 +556,6 @@ try {
     print "AVISO: no pude escribir los resultados en la imagen: " + e.getMessage()
 }
 
-// ---------------- config por imagen (trazabilidad, lo usa el 07) ----------------
 def dirPos = buildFilePath(PROJECT_BASE_DIR ?: System.getProperty("user.home"), "positividad"); mkdirs(dirPos)
 new File(buildFilePath(dirPos, nombreImg + "__config.txt")).withWriter("UTF-8") { w ->
     w.writeLine("marcador=${MARCADOR}"); w.writeLine("tipo=${P.tipo}"); w.writeLine("compartimento=${P.comp}")
@@ -730,7 +590,6 @@ new File(buildFilePath(dirPos, nombreImg + "__config.txt")).withWriter("UTF-8") 
     w.writeLine("fecha=${new Date()}")
 }
 
-// ---------------- resumen en el log ----------------
 def pct = { int a, int n -> n > 0 ? String.format(Locale.US, '%.1f', 100.0 * a / n) : '-' }
 print "================ ${MARCADOR} (${P.tipo}, ${P.comp}) - ${nombreImg} ================"
 ESTRATOS.each { e ->
@@ -792,9 +651,6 @@ if (nRoi > 0) {
 print String.format("  Listo en %.1f s", (System.currentTimeMillis() - t0) / 1000.0)
 
 
-// =============================================================================
-//  FUNCIONES (medicion por imagen y calibracion del proyecto)
-// =============================================================================
 String limpiarNombre(String s) { s == null ? '' : s.replaceAll("[\\\\/:*?\"<>|]", "_") }
 
 String claseDe(c) {
@@ -809,15 +665,12 @@ String claseDe(c) {
     return 'Otros'
 }
 
-// firma de las celulas de una imagen: si cambia (modelo re-aplicado), se vuelve a medir y a calibrar
 String firmaCelulas(List celulas) {
     def k = ['Tumor': 0, 'Estroma': 0, 'Infiltrante': 0, 'Incierto': 0, 'Otros': 0]
     celulas.each { c -> def e = claseDe(c); if (e != null) k[e] = k[e] + 1 }
     "n${celulas.size()}|T${k.Tumor}|E${k.Estroma}|I${k.Infiltrante}|U${k.Incierto}|O${k.Otros}".toString()
 }
 
-// vectores (h, d) con que se midio una imagen (encabezado del __dab_*.csv: "h=a b c;d=a b c") o con que se hizo
-// la calibracion (umbrales_*_calibrados.txt: lineas "h=a;b;c" y "d=a;b;c"). null si no se pueden leer.
 List leerVectores(File f) {
     try {
         String h = null, d = null
@@ -834,7 +687,6 @@ List leerVectores(File f) {
     } catch (Throwable e) { return null }
 }
 
-// true si el archivo se hizo con los MISMOS vectores h y d del preset (tolerancia 1e-6)
 boolean mismosVectores(File f, Map P) {
     def v = leerVectores(f)
     if (v == null) return false
@@ -850,7 +702,6 @@ String leerFirma(File f) {
     } catch (Throwable e) { return null }
 }
 
-// fondo propio (vidrio) + vectores del preset + DAB por celula (y cuantil del anillo de membrana)
 Map medirImagen(ImageData imageData, String nombreImg, Map P, String MARCADOR, Map opc) {
     def server = imageData.getServer()
     def bgUsado = P.bg.collect { it as double }
@@ -893,14 +744,12 @@ Map medirImagen(ImageData imageData, String nombreImg, Map P, String MARCADOR, M
     server = imageData.getServer()
     def stains = imageData.getColorDeconvolutionStains()
     def celulas = imageData.getHierarchy().getCellObjects().findAll { claseDe(it) != null }
-    // v5.2: celulas cuyo centro cae dentro de una anotacion "Negativo"
     def enRoi = Collections.newSetFromMap(new IdentityHashMap())
     def roisNeg = opc.patronRoi == null ? [] : imageData.getHierarchy().getAnnotationObjects().findAll { a -> esRoiNegativo(a, opc.patronRoi) }
     if (roisNeg) for (c in celulas) {
         double cx = c.getROI().getCentroidX(), cy = c.getROI().getCentroidY()
         if (roisNeg.any { it.getROI().contains(cx, cy) }) enRoi.add(c)
     }
-    // DAB (y hematoxilina) por compartimento con los vectores del preset
     def sDec = new TransformedServerBuilder(server).deconvolveStains(stains).build()
     def meas = [ObjectMeasurements.Measurements.MEAN]
     def comps = ObjectMeasurements.Compartments.values() as List
@@ -909,7 +758,6 @@ Map medirImagen(ImageData imageData, String nombreImg, Map P, String MARCADOR, M
         for (nm in nombres) { def v = c.getMeasurementList().get(nm); if (v != null && !Double.isNaN(v)) return (double) v }
         return Double.NaN
     }
-    // anillo de membrana: cuantil (1 - cobertura) del DAB de sus pixeles (membrana+ <=> cuantil >= corte)
     double[][] inv = stains.getMatrixInverse()
     double mR = stains.getMaxRed(), mG = stains.getMaxGreen(), mB = stains.getMaxBlue()
     double[] odR = new double[256], odG = new double[256], odB = new double[256]
@@ -954,14 +802,12 @@ Map medirImagen(ImageData imageData, String nombreImg, Map P, String MARCADOR, M
             celulas: celulas, filas: filas, membRes: membRes, enRoi: enRoi, nRoiAnot: roisNeg.size(), roiSig: firmaRoiAnot(roisNeg)]
 }
 
-// v5.2: anotacion de area con NOMBRE o CLASE "Negativo" (o "Control_N", "Ctrl neg")
 boolean esRoiNegativo(a, patron) {
     if (a == null || a.getROI() == null || !a.getROI().isArea()) return false
     String nm = a.getName() ?: '', cl = a.getPathClass()?.toString() ?: ''
     return (nm =~ patron).find() || (cl =~ patron).find()
 }
 
-// firma de los ROI 'Negativo' de una imagen: numero y area total (si cambian se vuelve a medir y a calibrar)
 String firmaRoiAnot(List rois) {
     if (rois == null || rois.isEmpty()) return '0'
     double area = 0; rois.each { area += it.getROI().getArea() }
@@ -970,7 +816,6 @@ String firmaRoiAnot(List rois) {
 
 String firmaRoi(Map m) { (m?.roiSig ?: '0') == '0' ? '' : "|R${m.roiSig}|C${m.enRoi.size()}".toString() }
 
-// valor de una clave del encabezado de un __dab_*.csv (null si no esta)
 String leerClave(File f, String clave) {
     try {
         if (!f.exists()) return null
@@ -980,7 +825,6 @@ String leerClave(File f, String clave) {
     } catch (Throwable e) { return null }
 }
 
-// archivo de medicion por imagen (valores CRUDOS: sin restar el fondo del lote)
 void escribirDump(File f, String nombreImg, String MARCADOR, boolean esCtrl, Map med, Map P, String firma) {
     def fmt = { double v -> Double.isNaN(v) ? "" : String.format(Locale.US, "%.6f", v) }
     f.getParentFile().mkdirs()
@@ -990,13 +834,11 @@ void escribirDump(File f, String nombreImg, String MARCADOR, boolean esCtrl, Map
                 med.bgUsado[0], med.bgUsado[1], med.bgUsado[2], med.bgFuente, Double.isNaN(med.fracVidrio) ? -1d : med.fracVidrio, fmt(med.dabVidrio),
                 esCtrl ? 1 : 0, med.roiSig ?: '0', med.enRoi?.size() ?: 0, P.h.join(' '), P.d.join(' '), firma))
         w.writeLine("imagen,marcador,control_negativo,clase,nucleo,citoplasma,celula,memb_q,hema_nucleo,hema_citoplasma")
-        String nmCsv = nombreImg.replace(',', ' ')          // un nombre con comas correria las columnas
-        // control_negativo POR CELULA: 1 = imagen control completa o celula dentro de un ROI "Negativo"
+        String nmCsv = nombreImg.replace(',', ' ')
         if (med != null) med.filas.each { r -> w.writeLine("${nmCsv},${MARCADOR},${(esCtrl || (r.size() > 7 && r[7] == 1)) ? 1 : 0},${r[0]},${fmt(r[1])},${fmt(r[2])},${fmt(r[3])},${fmt(r[4])},${fmt(r[5])},${fmt(r[6])}") }
     }
 }
 
-// la calibracion sirve si existe, todas las imagenes del proyecto tienen medicion y ninguna medicion es mas nueva
 boolean calibracionVigente(File fCal, File dirCal, String MARCADOR, List nombres, Map P) {
     if (!fCal.exists() || !mismosVectores(fCal, P)) return false
     long tCal = fCal.lastModified(); int n = 0
@@ -1008,9 +850,6 @@ boolean calibracionVigente(File fCal, File dirCal, String MARCADOR, List nombres
     def l = fCal.readLines("UTF-8").find { it.startsWith('n_archivos=') }
     return l != null && l.substring(11).trim().isInteger() && (l.substring(11).trim() as int) == n
 }
-// =============================================================================
-//  CALIBRACION DEL PROYECTO (antes 06b): lee positividad/calibracion/*__dab_<MARCADOR>.csv
-// =============================================================================
 boolean calibrarProyecto(String MARCADOR, Map cfg, Set nombresProyecto, File dirPos) {
 double PERCENTIL_NEGATIVO = cfg.PERCENTIL_NEGATIVO as double
 String METODO_ESCALA = cfg.METODO_ESCALA
@@ -1032,7 +871,7 @@ int MIN_CEL_CONTROL = cfg.MIN_CEL_CONTROL as int
 def PATRON_CONTROL = cfg.PATRON_CONTROL
 String USAR_ROI_NEGATIVO = cfg.USAR_ROI_NEGATIVO ?: 'si_no_hay_imagen'
 
-def COMPS = ['nucleo', 'citoplasma', 'celula', 'memb']      // memb = cuantil del anillo de membrana
+def COMPS = ['nucleo', 'citoplasma', 'celula', 'memb']
 def CLASES = ['Tumor', 'Estroma', 'Infiltrante']
 def dirCal = new File(dirPos, "calibracion")
 def archivos = (dirCal.listFiles() ?: []).findAll { it.getName().endsWith("__dab_${MARCADOR}.csv") &&
@@ -1040,8 +879,7 @@ def archivos = (dirCal.listFiles() ?: []).findAll { it.getName().endsWith("__dab
 int nArchivos = archivos.size()
 if (archivos.isEmpty()) { print "ERROR: no hay mediciones en ${dirCal} para ${MARCADOR}."; return false }
 
-// ---- utilidades ----
-def pctlArr = { double[] s, double p ->            // s YA ordenado
+def pctlArr = { double[] s, double p ->
     if (s == null || s.length == 0) return Double.NaN
     double pos = (p / 100.0) * (s.length - 1)
     int i = (int) Math.floor(pos); double f = pos - i
@@ -1058,15 +896,13 @@ def r4 = { double x -> Double.isNaN(x) ? Double.NaN : Math.round(x * 10000) / 10
 def f4 = { double x -> Double.isNaN(x) ? "" : String.format(Locale.US, "%.4f", x) }
 def patLote = java.util.regex.Pattern.compile(PATRON_LOTE)
 String SIN_LOTE = 'SIN_LOTE'
-def loteDe = { String img ->        // el 06 usa exactamente la misma regla (lee patron_lote y patron_paciente del txt)
+def loteDe = { String img ->
     def m = patLote.matcher(img)
     if (!m.find()) return SIN_LOTE
     String L = m.group(1).toUpperCase()
-    (L ==~ PATRON_PACIENTE || L.equalsIgnoreCase(MARCADOR)) ? SIN_LOTE : L     // nunca usar a la paciente o al marcador como lote
+    (L ==~ PATRON_PACIENTE || L.equalsIgnoreCase(MARCADOR)) ? SIN_LOTE : L
 }
 
-// ---- leer (por nombre de columna: sirve con archivos viejos y nuevos) ----
-// por imagen: [img, esCtrl, qc, lote, paciente, clase(String[]), valores: comp -> double[], hema: [hn, hc] o null]
 def porImagen = []
 def controles = []
 for (f in archivos) {
@@ -1085,7 +921,6 @@ for (f in archivos) {
     if (filas.isEmpty()) continue
     int n = filas.size()
     String img = filas[0][iImg]
-    // imagen control completa: encabezado (o nombre); archivos viejos sin 'roi_sig': la 1a fila manda (como antes)
     boolean esCtrl = (qc.containsKey('roi_sig') ? qc.control_negativo == '1' : filas[0][iCtrl] == '1') || (img =~ PATRON_CONTROL).find()
     String[] cl = new String[n]
     def vals = [:]; COMPS.each { vals[it] = new double[n] }
@@ -1097,7 +932,6 @@ for (f in archivos) {
     }
     def mp = img =~ PATRON_PACIENTE
     String pac = mp.find() ? mp.group(1).toUpperCase() : null
-    // v5.2: celulas dentro de un ROI "Negativo" (control_negativo = 1 en su fila) -> control aparte
     def idxRoi = esCtrl ? [] : (0..<n).findAll { filas[it][iCtrl] == '1' }
     if (idxRoi.isEmpty()) {
         porImagen << [img: img, ctrl: esCtrl, roi: false, qc: qc, lote: loteDe(img), pac: pac, clase: cl, v: vals, hn: hn, hc: hc]
@@ -1121,13 +955,12 @@ def ctrlCompletas = porImagen.findAll { it.ctrl && !it.roi }, ctrlRoi = porImage
 if (ctrlRoi && (USAR_ROI_NEGATIVO == 'nunca' || (USAR_ROI_NEGATIVO == 'si_no_hay_imagen' && ctrlCompletas))) {
     print "  ROI 'Negativo' en ${ctrlRoi.size()} imagen(es): NO se usan para calibrar (" +
           (USAR_ROI_NEGATIVO == 'nunca' ? "USAR_ROI_NEGATIVO = 'nunca'" : "hay imagen(es) control completas: ${ctrlCompletas.collect { it.img }.join(', ')}") + ")."
-    porImagen.removeAll(ctrlRoi)          // sus celulas tampoco entran al fondo ni a la escala (son control, no paciente)
+    porImagen.removeAll(ctrlRoi)
 } else if (ctrlRoi) {
     print "  Control negativo desde ROI 'Negativo': " + ctrlRoi.collect { "${it.img} (${it.clase.length} celulas)" }.join(', ')
 }
 porImagen.findAll { it.ctrl }.each { controles << it.img }
 if (porImagen.isEmpty()) { print "ERROR: los archivos de ${dirCal} estan vacios: pon RECALIBRAR_AHORA = true y corre otra vez."; return false }
-// vectores con que se midio (los del preset del 06): todas las imagenes deben coincidir
 def vecs = porImagen.collect { "${it.qc.h}|${it.qc.d}".toString() }.unique()
 if (vecs.size() > 1) { print "ERROR: las imagenes se midieron con vectores distintos ${vecs}: pon RECALIBRAR_AHORA = true y corre otra vez."; return false }
 def VH = (porImagen[0].qc.h ?: '').split(' ').findAll { it }.collect { it as double }
@@ -1141,7 +974,6 @@ if (controles.isEmpty()) {
 }
 def ctrlImgs = porImagen.findAll { it.ctrl }, proyImgs = porImagen.findAll { !it.ctrl }
 
-// valores de un grupo de imagenes, filtrando por clase (null = todas) y restando un fondo por imagen (opcional)
 def juntar = { List imgs, String comp, Collection clases, Closure offDe = null ->
     def out = new ArrayList<Double>()
     imgs.each { e ->
@@ -1155,14 +987,13 @@ def juntar = { List imgs, String comp, Collection clases, Closure offDe = null -
 int nCtrl = juntar(ctrlImgs, 'citoplasma', null).size()
 if (nCtrl < MIN_CEL_CONTROL) print "AVISO: el control negativo solo tiene ${nCtrl} celulas medidas: el 1+ puede ser inestable (agrega otra imagen de control negativo)."
 
-// ---- 1) fondo extra por lote ----
 def refFondo = [:], refFondoTodas = [:]
 COMPS.each { k ->
     def e = juntar(ctrlImgs, k, ['Estroma'])
     refFondo[k] = e.size() >= 100 ? pctl(e, CUANTIL_FONDO) : pctl(juntar(ctrlImgs, k, null), CUANTIL_FONDO)
     refFondoTodas[k] = pctl(juntar(ctrlImgs, k, null), CUANTIL_FONDO)
 }
-def fondoLote = [:]          // lote -> [comp: fondo restado]
+def fondoLote = [:]
 def infoLote = [:]
 proyImgs.groupBy { it.lote }.each { L, imgs ->
     def off = [:]; String fuente = 'estroma'
@@ -1179,7 +1010,6 @@ proyImgs.groupBy { it.lote }.each { L, imgs ->
 }
 def offDe = { e, String k -> e.ctrl ? 0d : (fondoLote[e.lote]?.get(k) ?: 0d) }
 
-// ---- 2) 1+ por clase (control negativo) ----
 def U1 = [:], U1comun = [:], ctrlMed = [:], nCtrlClase = [:]
 ['nucleo', 'citoplasma', 'celula'].each { k ->
     U1comun[k] = pctl(juntar(ctrlImgs, k, CLASES), PERCENTIL_NEGATIVO)
@@ -1193,10 +1023,8 @@ def U1 = [:], U1comun = [:], ctrlMed = [:], nCtrlClase = [:]
 CLASES.each { c -> if (UMBRAL_1MAS_POR_CLASE && nCtrlClase[c] < MIN_CEL_CONTROL_CLASE)
     print "AVISO: el control solo tiene ${nCtrlClase[c]} celulas ${c}: esa clase usa el 1+ comun." }
 
-// ---- 3) 2+ / 3+ : tumorales positivas, sin fondo de lote, mismo peso por paciente ----
 def rnd = new Random(13)
 def U = [:]; def resumen = [:]; def TOPE = [:]; def topeFuente = [:]; def topeLote = [:]; def POBL = [:]
-// mezcla de k gaussianas en 1D por EM (determinista: arranca en percentiles). Devuelve [w, mu, sd, logverosimilitud]
 def mezcla = { double[] x, int k ->
     int n = x.length; double[] s = Arrays.copyOf(x, n); Arrays.sort(s)
     double[] w = new double[k], mu = new double[k], sd = new double[k]
@@ -1219,7 +1047,6 @@ def mezcla = { double[] x, int k ->
     Integer[] o = (0..<k).toArray(new Integer[0]); Arrays.sort(o, { a, b -> Double.compare(mu[a], mu[b]) } as Comparator)
     [o.collect { w[it] }, o.collect { mu[it] }, o.collect { sd[it] }, ll]
 }
-// punto donde la poblacion b pasa a ser mas probable que la a (entre sus centros); sin cruce: punto medio
 def cruce = { List P, int a, int b ->
     def dens = { int j, double v -> double z = (v - P[1][j]) / P[2][j]; P[0][j] * Math.exp(-0.5 * z * z) / P[2][j] }
     double lo = P[1][a], hi = P[1][b]
@@ -1228,7 +1055,7 @@ def cruce = { List P, int a, int b ->
 }
 ['nucleo', 'citoplasma', 'celula'].each { k ->
     boolean RANGOS = METODO_ESCALA == 'rangos', POBLACIONES = METODO_ESCALA == 'poblaciones'
-    def porPac = [:]                 // paciente -> [[valor, lote], ...]  (rangos: todas las tumorales; porcentajes: solo positivas)
+    def porPac = [:]
     proyImgs.each { e ->
         double o = offDe(e, k); double[] v = e.v[k]; String[] c = e.clase
         String key = e.pac ?: e.img
@@ -1272,7 +1099,6 @@ def cruce = { List P, int a, int b ->
     if (Double.isNaN(u2) || u2 <= maxU1) u2 = maxU1 * 1.5d
     if (Double.isNaN(u3) || u3 <= u2) u3 = u2 * 1.5d
     U[k] = [r4(U1comun[k]), r4(u2), r4(u3)]
-    // resumen (control y proyecto con el fondo de lote restado)
     def cT = juntar(ctrlImgs, k, CLASES)
     def pT = juntar(proyImgs, k, ['Tumor'], offDe), pE = juntar(proyImgs, k, ['Estroma'], offDe)
     def pTcrudo = juntar(proyImgs, k, ['Tumor'])
@@ -1289,7 +1115,6 @@ def cruce = { List P, int a, int b ->
 def memC = juntar(ctrlImgs, 'memb', null)
 Double membU = memC.isEmpty() ? null : r4(pctl(memC, PERCENTIL_NEGATIVO))
 
-// ---- 5a) diafonia hematoxilina -> DAB en el control (solo si el 06 nuevo guardo la hematoxilina) ----
 def diafonia = [:]
 if (ctrlImgs.every { it.hn != null }) {
     [['nucleo', 'hn'], ['citoplasma', 'hc']].each { par ->
@@ -1304,7 +1129,6 @@ if (ctrlImgs.every { it.hn != null }) {
     }
 }
 
-// ---- 5b) misma paciente en lotes distintos ----
 def discrepancias = []
 proyImgs.findAll { it.pac }.groupBy { it.pac }.each { pac, imgs ->
     def porL = imgs.groupBy { it.lote }
@@ -1319,7 +1143,6 @@ proyImgs.findAll { it.pac }.groupBy { it.pac }.each { pac, imgs ->
         discrepancias << "${pac}: " + r.collect { L, x -> String.format(Locale.US, "%s %.0f %% pos (mediana %.3f, n=%d)", L, x.pos, x.med, x.n) }.join(' vs ')
 }
 
-// ---- escribir umbrales (clave=valor; QuPath no trae groovy.json; listas separadas por ';') ----
 def fTxt = new File(dirPos, "umbrales_${MARCADOR}_calibrados.txt")
 def lst = { List v -> v.collect { (it instanceof Double && ((Double) it).isNaN()) ? '' : it.toString() }.join(';') + (v.size() == 1 ? ';' : '') }
 fTxt.withWriter("UTF-8") { w ->
@@ -1329,7 +1152,7 @@ fTxt.withWriter("UTF-8") { w ->
     w.writeLine("fecha=${new java.text.SimpleDateFormat('yyyy-MM-dd HH:mm').format(new Date())}")
     w.writeLine("h=${lst(VH)}"); w.writeLine("d=${lst(VD)}")
     w.writeLine("controles=${lst(controles)}")
-    ['nucleo', 'citoplasma', 'celula'].each { k -> w.writeLine("umbrales_${k}=${lst(U[k])}") }   // [1+ comun, 2+, 3+]
+    ['nucleo', 'citoplasma', 'celula'].each { k -> w.writeLine("umbrales_${k}=${lst(U[k])}") }
     w.writeLine("memb_umbral=${membU == null ? '' : membU}")
     w.writeLine("umbral_1mas_por_clase=${UMBRAL_1MAS_POR_CLASE}")
     ['nucleo', 'citoplasma', 'celula'].each { k -> CLASES.each { c -> w.writeLine("u1_${k}_${c}=${r4(U1[k][c])}") } }
@@ -1338,7 +1161,7 @@ fTxt.withWriter("UTF-8") { w ->
     w.writeLine("patron_lote=${PATRON_LOTE}")
     w.writeLine("patron_paciente=${PATRON_PACIENTE.pattern()}")
     w.writeLine("fondo_cuantil=${CUANTIL_FONDO}")
-    w.writeLine("fondo_ref=${lst(COMPS.collect { f4(refFondo[it]) })}")             // nucleo;citoplasma;celula;membrana
+    w.writeLine("fondo_ref=${lst(COMPS.collect { f4(refFondo[it]) })}")
     fondoLote.keySet().sort().each { L -> w.writeLine("fondo_lote_${L}=${lst(COMPS.collect { f4(fondoLote[L][it]) })}") }
     w.writeLine("n_imagenes=${porImagen.size()}")
     w.writeLine("n_archivos=${nArchivos}")
@@ -1357,7 +1180,6 @@ fTxt.withWriter("UTF-8") { w ->
     diafonia.each { comp, r -> w.writeLine("diafonia_${comp}_pendiente=${r.pendiente}"); w.writeLine("diafonia_${comp}_r=${r.r}") }
 }
 
-// ---- lotes ----
 def fLot = new File(dirPos, "calibracion_${MARCADOR}_lotes.csv")
 fLot.withWriter("UTF-8") { w ->
     w.writeLine("lote,n_imagenes,n_pacientes,n_estroma,fuente,fondo_nucleo,fondo_citoplasma,fondo_celula,fondo_membrana,tumor_citoplasma_mediana_cruda,tumor_citoplasma_mediana_corregida")
@@ -1368,7 +1190,6 @@ fLot.withWriter("UTF-8") { w ->
     }
 }
 
-// ---- reporte por imagen (control de calidad) ----
 def fRep = new File(dirPos, "calibracion_${MARCADOR}_reporte_por_imagen.csv")
 def avisos = []
 fRep.withWriter("UTF-8") { w ->
@@ -1401,7 +1222,6 @@ fRep.withWriter("UTF-8") { w ->
     }
 }
 
-// ---- log ----
 print "  ---- ${MARCADOR}: umbrales calibrados (escala: ${METODO_ESCALA}) ----"
 print "  Control(es) negativo(s): ${controles.join(', ')}  (${nCtrl} celulas: " + CLASES.collect { "${it} ${nCtrlClase[it]}" }.join(', ') + ")"
 print "  Imagenes del proyecto  : ${proyImgs.size()}  en ${fondoLote.size()} lote(s)"

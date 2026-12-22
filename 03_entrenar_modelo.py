@@ -1,59 +1,10 @@
-# -*- coding: utf-8 -*-
-"""
-03_entrenar_modelo.py   (MV12.2 - perfiles + especialistas + infiltrantes por nido + correccion por perfil + multimarcador)
-=========================================================================================
-MV12.1:
-  * PERFIL POR NOMBRE: una imagen que empieza con P1_..P4_ (lo pone el 00a en
-    las carpetas por perfil) se entrena con ese perfil. Orden de prioridad:
-    --perfiles CSV  >  prefijo del nombre  >  automatico.
-  * CORRECCION POR PERFIL despues de la decision de los bosques: un modelo
-    logistico por perfil (pesos interpretables) revisa Tumor/Estroma/Incierto
-    con las caracteristicas que mas separan tumor de estroma EN ESE PERFIL.
-    Salida: pesos_correccion_por_perfil.csv. Desactivar: --sin-correccion.
-MV12:
-  * PERFIL de cada imagen de entrenamiento (P1 nidos cohesivos, P2 nidos
-    pequenos/cordones, P3 solido mixto, P4 celulas pequenas dispersas) a partir
-    de SUS celulas tumorales. Automatico (reglas) o tuyo: --perfiles
-    perfiles_imagen.csv (columnas imagen, perfil; vale "P1".."P4"). Lo que no
-    pongas en el CSV se asigna solo. Salida: perfiles_entrenamiento.csv.
-  * un modelo ESPECIALISTA por perfil (mismo modelo, peso x5 a sus imagenes).
-  * en la validacion cruzada, el perfil de las imagenes de prueba se predice
-    FUERA DE PLIEGUE (sin ver al paciente): cv_perfiles_por_imagen.csv.
-  --sin-perfiles      modelo MV11 (sin perfiles ni especialistas)
-  --sin-especialistas perfiles (para infiltrantes y el reporte) pero un solo modelo
-MV11:
-  --etiquetas export_celulas : toma las etiquetas NUEVAS de los CSV de 01 (tu
-      revision de las ROIs Propuesta) sin tener que rehacer 02 (las features no
-      dependen de las etiquetas). Recomendado tras 12_evaluar_revision.py.
-  --max-por-clase 800 (default): submuestreo espacial de etiquetas por
-      (imagen, clase). Misma exactitud, 3-7 veces mas rapido. 0 = todas.
-  Las celulas de ROIs Propuesta aceptadas pesan PESO_PROPUESTA (ts_common, 1.0).
-
-Entrena:
-  * MODELO DE REGION (Tumor vs Estroma): etapa 1 (celula + vecindario +
-    arquitectura de nido + pixel) y etapa 2 (auto-contexto, solo con >= 3
-    pacientes etiquetados). En prediccion se recalibra el corte por imagen.
-  * MODELO DE TIPO celular (tumoral vs estromal/inmune) con la morfologia
-    PROPIA de la celula: es el que reconoce a los Infiltrantes dentro de nidos.
-Etiquetas aceptadas: Tumor, Stroma, Infiltrante (Infiltrante cuenta como
-region tumoral y como tipo estromal). DAB nunca es feature.
-
-Validacion: GroupKFold POR PACIENTE (externo) con OOF interno. Reporta la
-exactitud por imagen (la que importa) y el % de infiltrantes por imagen.
-
-Uso:
-    python 03_entrenar_modelo.py --tabla ./tabla_features.parquet
-    python 03_entrenar_modelo.py --tabla ./tabla_features.parquet --extra ../otro_marcador/tabla_features.parquet
-    python 03_entrenar_modelo.py --sin-cv
-"""
-
 import argparse
 import glob
 import os
 import sys
 import time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import entorno_mv13  # noqa: E402  mismas versiones de paquetes que el modelo en todas las PCs
+import entorno_mv13
 entorno_mv13.preparar()
 
 import numpy as np
@@ -65,27 +16,11 @@ from sklearn.metrics import balanced_accuracy_score, roc_auc_score, confusion_ma
 
 import ts_common as tc
 
-# =====================================================================================
-# INTERRUPTOR (lo decides tu): perfil POR IMAGEN o POR PACIENTE
-#   "imagen"   cada imagen tiene su propio perfil (una paciente puede tener campos P1 y P3)
-#   "paciente" todas las imagenes de una paciente reciben UN solo perfil
-MODO_PERFIL = "imagen"        # <-- escribe aqui: "imagen" o "paciente"
-#   (tambien puedes usar --modo-perfil en la terminal; la terminal manda sobre esta linea)
-# =====================================================================================
+MODO_PERFIL = "imagen"
 
-# =====================================================================================
-# MODELO A ENTRENAR (MV13_5P)
-#   None        -> modelo COMPLETO de CD16 (modelo_ts_v10.joblib). El mejor para CD16.
-#   "molecular" -> MV13_5P_Transferible: sin contexto de pixel ni hematoxilina (otros marcadores; articulo)
-#   "inmune"    -> MV13_5P_Transferible_inmune: sin contexto de pixel (inmunes normalizados con Macenko)
-#   Los transferibles se guardan en modelos_transferibles\ (no pisan los archivos del completo).
-TRANSFERIBLE = None           # <-- None, "molecular" o "inmune"
-# =====================================================================================
+TRANSFERIBLE = None
 
-# =====================================================================================
-# NUCLEOS DEL PROCESADOR (lo decides tu). Mas nucleos = mas rapido y EL MISMO resultado.
-NUCLEOS = 18                  # <-- escribe aqui cuantos nucleos usar (si tu PC tiene menos, usa los que tenga)
-# =====================================================================================
+NUCLEOS = 18
 import warnings
 warnings.filterwarnings("ignore", category=pd.errors.PerformanceWarning)
 
@@ -97,7 +32,6 @@ def _cargar(ruta):
 
 
 def refrescar_etiquetas(df, carpeta):
-    """Reemplaza label / es_correccion / origen_etiqueta con las del export de 01."""
     archivos = [a for a in glob.glob(os.path.join(carpeta, "*.csv")) if tc._es_csv_export(a)]
     partes = []
     for a in archivos:
@@ -192,8 +126,6 @@ def main():
             sys.exit("[03] No encontre la tabla de features. Corre 02 o pasa --tabla.")
     print(f"[03] Tabla: {args.tabla}")
     if args.salida is None:
-        # MV12.3: el transferible va a su propia subcarpeta para no pisar los archivos del modelo normal
-        # (perfiles_entrenamiento.csv, pesos_correccion_por_perfil.csv, cv_*.csv)
         args.salida = os.path.join(os.path.dirname(os.path.abspath(args.tabla)),
                                    *(["modelos_transferibles"] if args.transferible else []),
                                    {None: "modelo_ts_v10.joblib", "molecular": "modelo_MV13_5P_Transferible.joblib",
@@ -202,7 +134,7 @@ def main():
 
     principal = _cargar(args.tabla)
     base_tabla = os.path.dirname(os.path.abspath(args.tabla))
-    if args.etiquetas and not os.path.isdir(args.etiquetas):      # ruta relativa a la carpeta de la tabla
+    if args.etiquetas and not os.path.isdir(args.etiquetas):
         alt = os.path.join(base_tabla, args.etiquetas)
         if os.path.isdir(alt):
             args.etiquetas = alt
@@ -210,7 +142,6 @@ def main():
             sys.exit(f"[03] No existe la carpeta de etiquetas '{args.etiquetas}' (ni en {base_tabla}).")
     tiene = "label" in principal.columns and principal["label"].isin(tc.ETIQUETAS_VALIDAS).any()
     if not args.etiquetas and not tiene:
-        # MV11: la tabla de 02 se hizo ANTES de revisar las ROIs -> tomar las etiquetas del export de 01
         exp = tc.buscar_carpeta_export(extra_dirs=[base_tabla] + ([args.dir] if args.dir else []))
         if exp:
             print(f"[03] La tabla no tiene etiquetas: las tomo del export de 01 ({exp}).")
@@ -220,7 +151,6 @@ def main():
     partes = [principal] + [_cargar(e) for e in args.extra]
     if args.extra:
         print(f"[03] Tablas extra: {len(args.extra)} (se entrenan juntas)")
-    # MV12.2: marcador de cada tabla (la parte tumor/estroma no usa DAB: se pueden mezclar marcadores)
     marc_tablas = []
     for nom_t, t in zip([args.tabla] + list(args.extra), partes):
         tp_, nm_, mot_ = tc.resolver_marcador(t["imagen"].astype(str).unique(), args.marcador)
@@ -243,7 +173,7 @@ def main():
     if "origen_etiqueta" in df.columns:
         og = df.loc[lab, "origen_etiqueta"].fillna("").replace("", "manual").value_counts().to_dict()
         print(f"[03] Origen de las etiquetas: {og}")
-    label_completa = df["label"].copy()          # para evaluar (13) con TODAS las etiquetas
+    label_completa = df["label"].copy()
     if args.max_por_clase and args.max_por_clase > 0:
         n0 = int(lab.sum())
         df["label"] = tc.submuestrear_etiquetas(df, args.max_por_clase)
@@ -267,7 +197,7 @@ def main():
     fab = lambda: tc.ConsensoBosques(n_estimators=args.arboles, n_jobs=args.n_jobs,
                                      min_samples_leaf=args.min_samples_leaf)
     perfiles_usuario = {}
-    if not args.perfiles and not args.sin_perfiles:      # MV12.2: TUS perfiles (00e/00d/00a), se buscan solos
+    if not args.perfiles and not args.sin_perfiles:
         imgs_t = df["imagen"].astype(str).unique()
         c, n_c = tc.buscar_perfiles_usuario(imgs_t, [base_tabla, os.getcwd(), os.path.dirname(os.path.abspath(__file__))])
         if c and n_c:
@@ -283,7 +213,6 @@ def main():
                 crudo[str(rr["imagen"])] = pn
                 if "imagen_original" in tp and pd.notna(rr.get("imagen_original")):
                     crudo.setdefault(str(rr["imagen_original"]), pn)
-        # empareja con o sin extension y con o sin prefijo P#_ (MV12.1)
         perfiles_usuario = tc.emparejar_nombres(crudo, df["imagen"].astype(str).unique())
         print(f"[03] Perfiles fijados por ti: {len(perfiles_usuario)} imagen(es) de la tabla ({ruta_p})")
     n_pref = len(tc.perfiles_por_nombre(df["imagen"].astype(str).unique()))
@@ -325,14 +254,13 @@ def main():
         PT = P.copy(); P1 = P.copy(); FOLD = np.zeros(len(df), int); INDI = P.copy()
         UBI = np.array([""] * len(df), dtype=object); perf_oof = []
         CORR = np.array([""] * len(df), dtype=object)
-        PEQ = np.zeros(len(df)); LIM = np.zeros(len(df)); LREC = np.zeros(len(df))   # reasignadas por reglas
+        PEQ = np.zeros(len(df)); LIM = np.zeros(len(df)); LREC = np.zeros(len(df))
         t0 = time.time()
         for f, (_, te_p) in enumerate(GroupKFold(n_splits=k).split(upac, groups=upac), 1):
             te = np.isin(pac, upac[te_p])
             b = entrenar(df[~te].reset_index(drop=True), verbose=False)
-            # sin etiquetas del paciente de prueba (ni para recalibrar ni para respetar anotaciones)
-            tc.PERFIL_USAR_PREFIJO = False      # MV12.2: el perfil del paciente de prueba lo decide el modelo
-            tc.PERFIL_V2_EXCLUIR_PACIENTES = set(upac[te_p])   # ... sin compararlo con sus propias imagenes
+            tc.PERFIL_USAR_PREFIJO = False
+            tc.PERFIL_V2_EXCLUIR_PACIENTES = set(upac[te_p])
             try:
                 r = tc.predecir_completo(b, df[te].drop(columns=["label"]).reset_index(drop=True))
             finally:
@@ -382,7 +310,6 @@ def main():
                   "validacion sale optimista (~0.99). La prueba real es tu revision (12) y ver el resultado de "
                   "04/05 en imagenes NO seleccionadas. Validado en las imagenes de prueba: ~0.90-0.95.")
         rep.to_csv(os.path.join(os.path.dirname(os.path.abspath(args.salida)), "cv_por_imagen_v10.csv"), index=False)
-        # predicciones fuera-de-pliegue por celula (las usa 13_evaluar_modelo.py)
         oof = pd.DataFrame({"id": df["id"].astype(str) if "id" in df else np.arange(len(df)),
                             "imagen": df["imagen"], "paciente": df["paciente"],
                             "label": label_completa.values, "prob_tumor": P, "prob_tumor_etapa1": P1,
@@ -390,8 +317,6 @@ def main():
                             "pliegue": FOLD, "ubicacion_infiltrante": UBI, "correccion_perfil": CORR,
                             "pequena_no_tumoral": PEQ, "estroma_limitrofe": LIM, "linfocito_reclasificado": LREC,
                             "origen_etiqueta": df["origen_etiqueta"].values if "origen_etiqueta" in df else ""})
-        # MV13_5P: TODAS las celulas (anotadas o no) fuera de pliegue -> % de celulas por clase y % CD16+
-        # por paciente sin que el modelo haya visto a esa paciente (lo usa 16_comparar_patologos.py)
         try:
             extra_cols = [c for c in ("centroid_x", "centroid_y", "dab_media", "dab_cel_media", "Cytoplasm: DAB: Mean",
                                       "Cell: DAB: Mean", "Nucleus: DAB: Mean") if c in df.columns]
@@ -454,7 +379,7 @@ def main():
         else:
             print("[03] (no hay perfiles tuyos con que comparar el perfil automatico)")
     if perf_oof_tabla is not None and bundle.get("perfiles") and "c_t_area_p90_rel" in perf_oof_tabla:
-        try:                                     # MV12.2 v2.3: vista FUERA DE PLIEGUE de tus imagenes como referencia
+        try:
             Dp = bundle["perfiles"]["entrenamiento"]
             tuyo = Dp[Dp["origen_perfil"].astype(str) != "automatico"] if "origen_perfil" in Dp else Dp
             pm = dict(zip(tuyo["imagen"].astype(str), tuyo["perfil"]))
@@ -486,7 +411,6 @@ def main():
     bundle.update({"umbral_inf": umbral_inf, "umbral_sup": umbral_sup, "importancias": imp,
                    "tipo_modelo": "consenso_rf_et", "arboles": args.arboles})
     bundle["modelo"] = bundle["modelo1"]; bundle["features"] = bundle["features1"]
-    # MV12.2: con que marcador(es) se entreno y como se veian sus features (para 14_verificar_transferencia)
     bundle["marcador_entrenamiento"] = {**marc_tablas[0], "tablas": marc_tablas}
     bundle["modo_perfil"] = tc.modo_perfil_activo()
     bundle["transferible"] = tc.SIN_TINCION
@@ -494,12 +418,12 @@ def main():
         bundle["ref_stats"] = tc.estadisticas_referencia(df, bundle["features1"])
     except Exception as e:
         print(f"[03] (no se guardaron estadisticas de referencia: {e})")
-    try:      # MV12.3: escala de hematoxilina de los nucleos ancla (linfocitos) por imagen, para el 04m
+    try:
         bundle["anclas_entrenamiento"] = tc.anclas_hematoxilina(df)
     except Exception as e:
         print(f"[03] (no se guardaron las anclas de hematoxilina: {e})")
-    bundle["entorno"] = entorno_mv13.versiones_actuales()      # versiones con que se entreno (todas las PCs)
-    joblib.dump(bundle, args.salida, compress=3)   # MV12: los especialistas multiplican el tamano
+    bundle["entorno"] = entorno_mv13.versiones_actuales()
+    joblib.dump(bundle, args.salida, compress=3)
     print(f"\n[03] Modelo guardado en {args.salida}")
     e_ = entorno_mv13.registrar(junto_a=args.salida)
     print("[03] Versiones del modelo (las demas PCs usaran las mismas): "

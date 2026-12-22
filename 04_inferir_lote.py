@@ -1,60 +1,8 @@
-# -*- coding: utf-8 -*-
-"""
-04_inferir_lote.py   (MV12.1)
-============================
-MV12.1: el prefijo P1_..P4_ del nombre (00a) fija el perfil; --perfiles CSV
-      manda sobre el prefijo (empareja con o sin extension / prefijo).
-MV12.1: CORRECCION POR PERFIL despues de los bosques (columnas
-      correccion_perfil = T->S, S->T, T->I, S->I, I->T, I->S y prob_juez_perfil;
-      conteos corr_* en el resumen). --sin-correccion para no aplicarla.
-MV12: PERFIL MORFOLOGICO por imagen (P1 nidos cohesivos, P2 nidos pequenos /
-      cordones, P3 solido mixto, P4 celulas pequenas dispersas): se reconoce por
-      sus celulas tumorales comparandola con las imagenes de entrenamiento
-      ("imagen_afin") + reglas, y se aplica el ESPECIALISTA de ese perfil y su
-      configuracion de infiltrantes. perfiles_por_imagen.csv lo explica imagen
-      por imagen. Corregir a mano: --perfiles perfiles_forzados.csv (imagen,perfil).
-MV12: INFILTRANTES POR NIDO: celulas pequenas, de morfologia estromal,
-      fusiformes o DAB+ DENTRO del nido o en su PERIFERIA inmediata ->
-      Infiltrante (columna ubicacion_infiltrante = interior / periferia).
-      nidos_por_imagen.csv: nidos y conteos por imagen.
-MV11: con marcador inmune cada Infiltrante (linaje estromal/inmune dentro de
-      un nido, detectado por morfologia, por ser linfocito o por DAB) queda
-      como "inmune infiltrante positiva" o "inmune infiltrante NEGATIVA" segun
-      la DAB de la celula (--umbral-dab-infiltrante, default 0.10 = umbral CD16
-      de 06). Columna infiltrante_dab en predicciones y conteos en el resumen.
-MV11.1: LINFOCITOS DENTRO DEL NIDO: celulas pequenas, redondas y de nucleo
-      oscuro rodeadas por celulas tumorales (que antes quedaban como Tumor)
-      pasan a Infiltrante (motivo "linfocito en nido"); si son DAB- quedan como
-      "inmune infiltrante negativa". Columna linfocito_en_nido y conteos
-      n_linfocitos_en_nido, n_infiltrante_inmune_negativa,
-      infiltrantes_neg_por_100_tumorales en el resumen.
-MV11: --ajuste-local  adapta el modelo a CADA imagen con parches automaticos
-      de alta confianza (los mismos criterios que 10) + tus anotaciones de
-      esa imagen. Se aplica solo si hay >= 3 zonas seguras por clase.
-      Resultado por imagen en ajuste_local_por_imagen.csv.
-
-Aplica el modelo v10.2 a TODAS las imagenes de la tabla de 02 y escribe:
-  - predicciones/<imagen>__pred.csv  (para 05_qupath_reimportar.groovy)
-  - resumen_cohorte.csv               (por imagen: % Tumor/Estroma/Infiltrante/Incierto,
-                                       patron arquitectural y metricas de infiltrantes)
-  - recalibracion_por_imagen.csv      (auditoria del corte por imagen)
-
-Clases: Tumor (rojo), Stroma (verde), Infiltrante (cafe: celula estromal/inmune
-en el interior de un nido tumoral cohesivo), Incierto (gris).
-
-Metricas de infiltrantes (solo si el perfil es de nidos cohesivos; si no, "no aplica"):
-  pct_infiltrante_linaje_estromal = Infiltrante / (Estroma + Infiltrante) x 100
-  infiltrantes_por_100_tumorales  = Infiltrante / Tumor x 100
-
-Uso:
-    python 04_inferir_lote.py --tabla ./tabla_features.parquet --modelo ./modelo_ts_v10.joblib
-"""
-
 import argparse
 import os
 import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import entorno_mv13  # noqa: E402  mismas versiones de paquetes que el modelo en todas las PCs
+import entorno_mv13
 entorno_mv13.preparar()
 
 import numpy as np
@@ -63,23 +11,9 @@ import joblib
 
 import ts_common as tc
 
-# =====================================================================================
-# INTERRUPTOR (lo decides tu): perfil POR IMAGEN, POR PACIENTE o MIXTO
-#   "mixto"    (recomendado) cada paciente toma el perfil del CONSENSO de sus imagenes (pesado por sus
-#              celulas tumorales; empate -> su perfil en CD16). Una imagen distinta solo conserva su perfil
-#              si su evidencia es muy fuerte, y queda marcada para revisar. Tus perfiles siempre mandan.
-#   "imagen"   cada imagen tiene su propio perfil (una paciente puede tener campos P1 y P4)
-#   "paciente" todas las imagenes de una paciente reciben UN solo perfil (sin excepciones)
-#   "auto"     el mismo con que se entreno el modelo
-MODO_PERFIL = "mixto"       # <-- escribe aqui: "mixto", "imagen", "paciente" o "auto"
-#   (tambien puedes usar --modo-perfil en la terminal; la terminal manda sobre esta linea)
-# =====================================================================================
+MODO_PERFIL = "mixto"
 
-# =====================================================================================
-# NUCLEOS DEL PROCESADOR (version ESTANDAR: se adapta a cualquier PC). Mismo resultado con cualquier numero.
-NUCLEOS = "auto"              # <-- "auto" = todos los de la PC menos uno (version estandar);
-#                                   o escribe un numero, p. ej. NUCLEOS = 4
-# =====================================================================================
+NUCLEOS = "auto"
 import warnings
 warnings.filterwarnings("ignore", category=pd.errors.PerformanceWarning)
 
@@ -177,7 +111,7 @@ def main():
             if args.modelo is None:
                 sys.exit(f"[04] No hay modelo .joblib en {args.entrenamiento}: corre ahi el 03.")
         print(f"[04] Modelo de la cohorte de entrenamiento indicada: {args.modelo}")
-    if args.modelo is None:            # MV12.2: junto a la tabla o en la cohorte de ENTRENAMIENTO del proyecto
+    if args.modelo is None:
         args.modelo, por_que = tc.buscar_modelo_entrenamiento(args.tabla)
         if args.modelo:
             print(f"[04] Modelo encontrado ({por_que}): {args.modelo}")
@@ -187,7 +121,6 @@ def main():
             sys.exit("[04] No encontre el modelo .joblib: corre el 03 en la cohorte de entrenamiento o usa "
                      "--entrenamiento \"carpeta\" / --modelo \"archivo\".")
     base = os.path.dirname(os.path.abspath(args.tabla))
-    # MV12.2: en validacion/problema el perfil lo decide el modelo (el prefijo del 00a era solo una propuesta)
     misma_cohorte = os.path.dirname(os.path.abspath(args.modelo)) == base or any(
         os.path.abspath(base).startswith(os.path.abspath(c)) for c in tc.carpetas_cohorte(base, subir=2, bajar=0))
     tc.PERFIL_USAR_PREFIJO = (args.perfil_prefijo == "si") or (args.perfil_prefijo == "auto" and misma_cohorte)
@@ -224,7 +157,7 @@ def main():
               f"Reconstruye la tabla con el MISMO 02 del entrenamiento.")
 
     forz = {}
-    if not args.perfiles and not args.sin_perfiles:      # MV12.2 v2.3: tus correcciones del 04b se usan solas
+    if not args.perfiles and not args.sin_perfiles:
         rev = os.path.join(os.path.dirname(os.path.abspath(args.tabla)), "revision_perfiles", "perfiles_revision.csv")
         if os.path.exists(rev):
             try:
@@ -236,7 +169,7 @@ def main():
                 print(f"[04] (no pude leer {rev}: {e})")
     if args.perfiles:
         tp = pd.read_csv(args.perfiles, encoding="utf-8-sig")
-        if "perfil_correcto" in tp.columns:          # MV12.2: CSV de revision del 04b (solo lo que corregiste)
+        if "perfil_correcto" in tp.columns:
             tp = tp[tp["perfil_correcto"].map(lambda v: tc.normalizar_perfil(v) is not None)].copy()
             tp["perfil"] = tp["perfil_correcto"]
         crudo = {str(a): b for a, b in zip(tp["imagen"], tp["perfil"]) if tc.normalizar_perfil(b)}
@@ -244,11 +177,8 @@ def main():
             for a, b in zip(tp["imagen_original"], tp["perfil"]):
                 if pd.notna(a) and tc.normalizar_perfil(b):
                     crudo.setdefault(str(a), b)
-        forz = tc.emparejar_nombres(crudo, df["imagen"].astype(str).unique())   # con/sin extension o prefijo P#_
+        forz = tc.emparejar_nombres(crudo, df["imagen"].astype(str).unique())
         print(f"[04] Perfiles forzados por ti: {len(forz)} imagen(es) de la tabla")
-    # MV12.2: en validacion/analisis/cohorte completa, las imagenes que TU perfilaste en la cohorte de
-    # entrenamiento conservan TU perfil (guardado en el modelo); las demas se perfilan solas (v2)
-    #        Tambien las de tu perfiles_imagen.csv de entrenamiento (como esta HOY) y las referencias del paquete.
     conocidas = {}
     if not misma_cohorte and not args.sin_perfiles and not args.sin_conocidas:
         K = tc.perfiles_conocidos(args.tabla, bundle)
@@ -283,7 +213,7 @@ def main():
         if args.peso_misma_paciente is not None:
             tc.PERFIL_PESO_PRIOR = args.peso_misma_paciente
         extra_csv = list(args.perfiles_otro_marcador)
-        if not extra_csv and otro_marcador:    # perfiles ya calculados en el proyecto del otro marcador
+        if not extra_csv and otro_marcador:
             raiz_otro = os.path.dirname(os.path.dirname(os.path.abspath(args.modelo)))
             for rt, dirs, fs in os.walk(raiz_otro):
                 if rt[len(raiz_otro):].count(os.sep) >= 3:
@@ -463,7 +393,7 @@ def main():
         print(f"[04] Ajuste local aplicado en {int(dl['ajuste_local'].sum())} de {len(dl)} imagenes "
               f"(las demas: < 3 zonas seguras por clase, se usa el modelo global)")
     dpf = r.get("diag_perfiles", pd.DataFrame())
-    if len(dpf) and conocidas and "origen_perfil" in dpf.columns:      # de donde viene tu perfil
+    if len(dpf) and conocidas and "origen_perfil" in dpf.columns:
         m_ = dpf["imagen"].astype(str).isin(conocidas) & (dpf["origen_perfil"].astype(str) == "tu perfil (CSV o entrenamiento)")
         dpf.loc[m_, "origen_perfil"] = dpf.loc[m_, "imagen"].astype(str).map(lambda i: conocidas[i][1])
     if len(dpf):
@@ -474,7 +404,7 @@ def main():
                                "perfil_otro_marcador", "perfil_misma_paciente", "perfil_reglas", "perfil_vecinos",
                                "segundo_perfil", "imagen_afin")
                    if c in dpf.columns]].to_string(index=False))
-        if "motivo_perfil" in dpf.columns:       # MV13_5P: modo mixto
+        if "motivo_perfil" in dpf.columns:
             mov = dpf[dpf["motivo_perfil"].astype(str).str.contains("->", regex=False)]
             het = dpf[dpf["motivo_perfil"].astype(str).str.contains("REVISAR", regex=False)]
             print(f"[04] Perfil MIXTO (por paciente): {len(mov)} imagen(es) tomaron el perfil de su paciente; "
@@ -503,16 +433,15 @@ def main():
                           f"revisala con el 04b")
                 print(f"[04] REVISAR CON EL 04b: {len(dud)} de {len(dpf)} imagenes (las demas: perfil seguro o tuyo). "
                       f"Lo que corrijas en perfiles_revision.csv se usa solo al volver a correr el 04 y se aprende.")
-        try:                                       # MV12.2 v2.3: biblioteca de tus perfiles (aprende de ti)
+        try:
             org_ = dpf["origen_perfil"].astype(str) if "origen_perfil" in dpf else pd.Series("", index=dpf.index)
-            mias_ = set(forz) - set(conocidas)          # las que TU fijaste en esta cohorte (CSV / 04b)
+            mias_ = set(forz) - set(conocidas)
             tuyos_ = dpf[(dpf["imagen"].astype(str).isin(mias_) & org_.str.startswith("tu perfil")) |
                          org_.str.startswith("prefijo")]
             if len(tuyos_) and tc.PERFIL_V23_HABILITADO and not misma_cohorte:
                 tc.guardar_biblioteca(tuyos_, cohorte=os.path.basename(base), marcador=nombre_marc or "")
         except Exception as e:
             print(f"[04] (biblioteca de perfiles no actualizada: {e})")
-        # MV12.2: perfiles por PACIENTE (el perfil de cada una de sus imagenes)
         try:
             Q = dpf.assign(paciente=dpf["imagen"].astype(str).map(tc.extraer_paciente),
                            _p=dpf["perfil"].astype(str).str[:2], _c=pd.to_numeric(dpf["confianza"], errors="coerce"))
@@ -605,7 +534,7 @@ def main():
               f"'inmune infiltrante negativa' (05 las colorea distinto).")
     print("[04] Zonas 'Revisar': 05 las dibuja en QuPath. Cambia su clase a Tumor o Stroma (o borralas / "
           "recortalas) y vuelve a correr 01 -> 02 -> 03: es la forma mas eficiente de bajar el Incierto.")
-    if not args.sin_resumen:               # MV12.2: resumen ligero con la clase de cada celula (para perfiles)
+    if not args.sin_resumen:
         try:
             ruta_perf = args.perfiles if args.perfiles and os.path.exists(str(args.perfiles)) else None
             if ruta_perf is None:

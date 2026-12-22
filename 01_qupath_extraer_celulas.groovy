@@ -1,43 +1,6 @@
-/**
- * 01_qupath_extraer_celulas.groovy   (QuPath 0.7.0 | MV12.1)
- * ========================================================
- * Exporta, por imagen:
- *   1) export_celulas/<imagen>.csv : id, centroide, etiqueta (Tumor/Stroma por
- *      contencion del centroide en tus anotaciones), es_correccion,
- *      nuc_orient_deg / nuc_elong (NUEVO v10: orientacion y elongacion del
- *      nucleo por momentos del poligono -> orden nematico del estroma) y TODAS
- *      las medidas numericas.
- *   2) export_celulas/contexto/<imagen>__contexto_ds<D>.png (NUEVO v10): la
- *      imagen reducida para el contexto de pixel de 02 (tejido/luz, fondo de
- *      hematoxilina, coherencia de fibras).
- *
- * Correcciones por celula (sin depender de umbrales): si 05 guardo
- * 'pred_modelo' (1 Tumor / 0 Stroma / 0.5 Incierto) y tu cambiaste la clase
- * de la celula, cuenta como correccion. Si coincide con el modelo NO se usa
- * como etiqueta (evita entrenar con las propias predicciones).
- *
- * v10.2: acepta la clase "Infiltrante" (celula estromal/inmune dentro de un
- * nido). Puedes marcarla con anotaciones de clase Infiltrante (pequenas, sobre
- * las celulas) o cambiando la clase de la celula en QuPath. Las anotaciones
- * Infiltrante tienen prioridad sobre la region Tumor que las contiene.
- *
- * MV11: acepta las ROIs "Propuesta Tumor" / "Propuesta Stroma" que dibujo 11
- * (las que dejaste tras revisar) como etiquetas Tumor / Stroma. La columna
- * origen_etiqueta dice de donde viene cada etiqueta: manual | propuesta |
- * correccion (12_evaluar_revision.py la usa para medir tu revision). Si una
- * ROI tuya se superpone con una Propuesta, manda la tuya.
- *
- * MV12.1: (a) dentro de un mismo tipo de ROI manda la MAS PEQUENA (un trazo Stroma
- *   sobre el borde gana a la ROI Tumor que lo rodea); (b) una celula a la que le
- *   pones clase a mano (Stroma/Tumor/Infiltrante) es etiqueta aunque aun no haya
- *   modelo, y pesa como correccion.
- *
- * Uso: Run -> Run for project.
- */
 import qupath.lib.common.GeneralTools
 import qupath.lib.regions.RegionRequest
 
-// ----------------------- CONFIGURACION -----------------------
 def RUTA_SALIDA = buildFilePath(PROJECT_BASE_DIR ?: System.getProperty("user.home"), "export_celulas")
 def MAPA_CLASES = ["tumor": "Tumor", "tumour": "Tumor", "tumoral": "Tumor",
                    "stroma": "Stroma", "estroma": "Stroma", "stromal": "Stroma", "estromal": "Stroma",
@@ -49,18 +12,11 @@ def MAPA_CLASES = ["tumor": "Tumor", "tumour": "Tumor", "tumoral": "Tumor",
                    "propuesta tumor": "Tumor", "propuesta stroma": "Stroma", "propuesta estroma": "Stroma"]
 def MARCA_CORRECCION = "correc"
 boolean EXPORTAR_CONTEXTO = true
-double DS_MIN = 4.0              // downsample de la imagen de contexto
-int LADO_MAX_CONTEXTO = 4000     // si la imagen es enorme, se sube el downsample
-// MV12.1: CLASE PUESTA A MANO EN UNA CELULA = etiqueta (aunque aun no haya modelo).
-// Sirve para el borde mezclado del nido: dibujas la ROI Tumor siguiendo el nido y
-// cambias a "Stroma" solo las celulas pequenas de estroma que quedaron dentro.
-// Si mas del 30 % de las celulas de la imagen ya trae clase (p. ej. de otro
-// clasificador), NO se usan (para no entrenar con clases automaticas).
+double DS_MIN = 4.0
+int LADO_MAX_CONTEXTO = 4000
 boolean ETIQUETA_POR_CELULA = true
 double MAX_FRAC_CELULAS_CON_CLASE = 0.30
-// Respaldo si la celula trae prob_tumor pero no pred_modelo (exports viejos):
 double UMBRAL_INF = 0.40, UMBRAL_SUP = 0.60
-// -------------------------------------------------------------
 
 mkdirs(RUTA_SALIDA)
 def imageData = getCurrentImageData()
@@ -77,17 +33,13 @@ def leerClase = { obj ->
     def c
     try { c = obj.getClassification() } catch (ignored) { c = obj.getPathClass()?.getName() }
     if (c == null) return null
-    // minusculas y sin acentos ("Infiltración" -> "infiltracion")
     c = java.text.Normalizer.normalize(c.toString(), java.text.Normalizer.Form.NFD).replaceAll("\\p{M}", "")
     return c.toLowerCase().trim()
 }
-// "Infiltrante: Negativa" -> "infiltrante" (clase derivada) si la completa no esta en el mapa
 def claseBase = { String k -> k == null ? null : (MAPA_CLASES.containsKey(k) ? k : k.split(":")[0].trim()) }
 
-// Anotaciones de etiqueta
 def anot = []
 def ignoradas = [:]
-// MV13_5P (opcion A): anotaciones "Negativo" (nombre o clase) = control negativo -> columna roi_negativo
 def PATRON_ROI_NEG = ~/(?i)(control[_\- ]?n(eg(ativo)?)?|negativo|ctrl[_\- ]?neg)(?![a-z])/
 def roisNeg = getAnnotationObjects().findAll { a -> a.getROI() != null && a.getROI().isArea() &&
         (((a.getName() ?: '') =~ PATRON_ROI_NEG).find() || (((a.getPathClass()?.toString()) ?: '') =~ PATRON_ROI_NEG).find()) }
@@ -102,9 +54,6 @@ for (ann in getAnnotationObjects()) {
                  origen: k.startsWith("propuesta") ? "propuesta" : "manual"]
     }
 }
-// Infiltrante primero, luego tus ROIs, al final las Propuesta; dentro de cada grupo
-// MANDA LA ROI MAS PEQUENA (MV12.1): un trazo de pincel "Stroma" sobre el borde del
-// nido gana sobre la ROI Tumor grande que lo contiene.
 def prioridad = { a -> a.label == "Infiltrante" ? 0 : (a.origen == "manual" ? 1 : 2) }
 anot = anot.sort { x, y -> (prioridad(x) <=> prioridad(y)) ?: (x.roi.getArea() <=> y.roi.getArea()) }
 if (roisNeg) print "ROI 'Negativo' (control negativo): ${roisNeg.size()} anotacion(es) -> columna roi_negativo"
@@ -113,7 +62,6 @@ if (ignoradas)
     print "AVISO: anotaciones con clase NO reconocida (no se exportan como etiqueta): ${ignoradas}. " +
           "Usa Tumor, Stroma o Infiltrante (tambien valen Infiltrado, Linfocito, TIL, Estroma)."
 
-// Orientacion (grados) y elongacion por momentos de area del poligono
 def momentos = { roi ->
     try {
         def g = roi.getGeometry()
@@ -147,7 +95,6 @@ def nombresMedidas = new LinkedHashSet()
 celulas.each { nombresMedidas.addAll(it.getMeasurementList().getNames()) }
 nombresMedidas = new ArrayList(nombresMedidas)
 
-// clases puestas a mano en celulas (sin prediccion del modelo guardada)
 int nConClase = celulas.count { c -> def k = leerClase(c)?.split(":")?.getAt(0)?.trim(); k != null && MAPA_CLASES.containsKey(k) &&
         c.getMeasurementList().get("pred_modelo") == null && c.getMeasurementList().get("prob_tumor") == null }
 boolean usarClaseCelula = ETIQUETA_POR_CELULA && nConClase > 0 && nConClase <= MAX_FRAC_CELULAS_CON_CLASE * celulas.size()
@@ -168,8 +115,7 @@ archivo.withWriter("UTF-8") { w ->
         def label = ""; def esCorr = 0; def origen = ""
         for (a in anot) { if (a.roi.contains(cx, cy)) { label = a.label; esCorr = a.corr; origen = a.origen; break } }
         if (label != "" && esCorr == 1) nCorrReg++
-        // correccion a nivel de celula
-        def claseCel = leerClase(cell)?.split(":")?.getAt(0)?.trim()   // "Infiltrante: Negativa" -> "infiltrante"
+        def claseCel = leerClase(cell)?.split(":")?.getAt(0)?.trim()
         if (claseCel != null && MAPA_CLASES.containsKey(claseCel)) {
             def claseModelo = null
             def pm = ml.get("pred_modelo")
@@ -182,7 +128,7 @@ archivo.withWriter("UTF-8") { w ->
             }
             if (claseModelo != null && MAPA_CLASES[claseCel].toLowerCase() != claseModelo) {
                 label = MAPA_CLASES[claseCel]; esCorr = 1; origen = "correccion"; nCorrCel++
-            } else if (claseModelo == null && usarClaseCelula) {      // MV12.1: clase a mano, sin modelo aun
+            } else if (claseModelo == null && usarClaseCelula) {
                 label = MAPA_CLASES[claseCel]; esCorr = 1; origen = "correccion"; nCelMano++
             }
         }

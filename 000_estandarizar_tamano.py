@@ -1,64 +1,3 @@
-# -*- coding: utf-8 -*-
-# VERSION RECONSTRUIDA (10-dic-2026): 000 v2 con el que se prepararon CD56 y CD161 (14-nov-2026) y
-# CD16 de evaluacion / CD16EVAL (16-nov-2026). MACENKO_VERSION = "v2_conserva_dab"; escala v1 (sin
-# ESCALA_VERSION, sin "rehacer siempre"). Verificado: reproduce pixel a pixel las imagenes _Ajustada y el
-# objetivo_macenko_*.json de esas tres carpetas.
-"""
-000_estandarizar_tamano.py   (MV12.3 - fase de preparacion: escala, normalizacion y perfil preliminar)
-=========================================================================================
-MV12.3 -- MARCADORES NUEVOS (el modelo de CD16 se aplica a cualquier marcador)
-  1. ESCALA COMO CD16: si existe Output_CD16_Ajustada (con su registro), el tamano de
-     referencia es el de CD16, para que los nucleos midan lo mismo en pixeles que en el
-     entrenamiento. Al final compara el tamano nuclear tipico con CD16 y avisa si difiere.
-  2. NORMALIZACION MACENKO (solo marcadores INMUNES: CD56, CD8, FOXP3...): con tu imagen de
-     referencia en una carpeta Referencia_<MARCADOR> (p. ej. Referencia_CD8, junto a Output_CD8).
-     Hematoxilina -> la de CD16 (Referencia_CD16 o, si no hay, Output_CD16_Ajustada);
-     color de la DAB -> el de tu Referencia_<MARCADOR> (o el estandar si la referencia tiene poca DAB).
-     v2 (CONSERVA LA DAB): cada imagen se separa con SU hematoxilina y la DAB de cada pixel se copia tal
-     cual (no se pierde la tincion debil ni se crea donde no hay). Despues se VERIFICA el archivo guardado
-     y se escribe imagenes_con_fallas_normalizacion_<MARCADOR>.txt / reporte_normalizacion_<MARCADOR>.csv
-     (% de DAB perdida y generada por imagen) y revision_normalizacion/ (comparacion de las que fallan).
-     Imprime los vectores que debes poner en el PRESET del 00 y del 06.
-     Los MOLECULARES (MICA, PODN, IL22RA2, S100B: 1+/2+/3+) NUNCA se normalizan.
-  3. PERFIL PRELIMINAR por pixeles (P1-P5): perfiles_preliminares_<MARCADOR>.csv. Es
-     orientativo; el perfil que decide que especialista se aplica lo da el 04m (con las celulas).
-¿Por que? El modelo y la deteccion de QuPath (00) miden en PIXELES: si unas
-imagenes son de 2592 x 1944 y otras de 1600 x 1200 (el MISMO campo con menos
-pixeles), los nucleos de las segundas miden 0.62 veces menos y el modelo los
-confunde (pequeno = estroma / P4). Este script crea una copia de la carpeta con
-todas las imagenes a la MISMA escala de pixel:
-
-    Output_CD16/            (originales: no se tocan)
-    Output_CD16_Ajustada/   (copias estandarizadas: con ESTA trabajas despues)
-        ajuste_tamano_Output_CD16.csv   registro: tamano original, nuevo, factor, motivo
-
-Como decide el tamano:
-  * Tamano de referencia = el MAS GRANDE de los tamanos frecuentes de la carpeta
-    (>= 5 % de las imagenes; p. ej. 2592 x 1944): las pequenas se agrandan y las
-    grandes nunca pierden detalle. O el que pidas con --ancho 2592.
-  * NOMBRES: cada imagen conserva EXACTAMENTE su nombre (codigo de arreglo,
-    paciente, comas, espacios, "norm_", extension) y su subcarpeta. El script
-    no renombra ni borra nada: ni en la carpeta original ni en la _Ajustada.
-  * Imagen con la MISMA proporcion (4:3) pero otro tamano  -> es el mismo campo
-    con otra resolucion: se reescala al tamano de referencia.
-  * Si el nombre trae el aumento (_10X_, _20X_, _40X_) y difiere del mas comun,
-    se corrige (un campo a 20X se reduce a la mitad para quedar a la escala de 10X).
-  * Imagen con OTRA proporcion (posible recorte): se estima la escala por el
-    tamano tipico de los nucleos y se avisa en el registro para que la revises.
-  * Las que ya tienen el tamano correcto se copian tal cual (rapido).
-  * Laminas completas (.svs, .ndpi, .mrxs, .vsi, .czi...) se copian sin cambios
-    (QuPath ya conoce su tamano de pixel).
-  * Se conserva el nombre, la extension y la subcarpeta. Si la imagen trae
-    resolucion (dpi) se actualiza para que QuPath siga midiendo bien en micras.
-  * Incremental: si vuelves a correrlo, solo procesa imagenes nuevas o cambiadas.
-
-Uso:
-    python 000_estandarizar_tamano.py --marcador CD16
-    python 000_estandarizar_tamano.py --marcador CD16 --ancho 2592     (fija el ancho de referencia)
-    python 000_estandarizar_tamano.py --marcador CD16 --simular        (solo muestra que haria)
-Despues:
-    python 00a_seleccionar_cohortes.py --marcador CD16   (usa sola la carpeta _Ajustada si existe)
-"""
 import argparse
 import glob
 import importlib
@@ -91,7 +30,7 @@ def asegurar_dependencias(deps=DEPENDENCIAS):
 
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import entorno_mv13  # noqa: E402  mismas versiones de paquetes que el modelo en todas las PCs
+import entorno_mv13
 entorno_mv13.preparar()
 
 asegurar_dependencias()
@@ -103,26 +42,15 @@ from PIL import Image
 Image.MAX_IMAGE_PIXELS = None
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-# =====================================================================================
-# MV12.3 (marcadores nuevos). Con el boton > se usan estas lineas.
-NORMALIZAR = "auto"        # "auto": inmune -> Macenko con Referencia_<MARCADOR>; molecular -> nunca
-                           # "si" / "no" para forzarlo
-ESCALA_COMO_CD16 = True    # el tamano de referencia se toma de Output_CD16_Ajustada (si existe)
-PERFIL_PRELIMINAR = True   # perfil por pixeles de cada imagen (orientativo)
-AJUSTE_NUCLEAR = False     # True = imagenes de OTRO tamano (p. ej. 1600x1200) cuyos nucleos no miden como los
-                           # de CD16 (+-10 %) se corrigen con el tamano nuclear. Apagado por defecto: el tamano
-                           # nuclear tambien cambia con la biologia (tumor de nucleos grandes) y con la nitidez;
-                           # en la prueba MV12.3 dos medidas distintas no coincidieron. Solo se AVISA.
-# =====================================================================================
+NORMALIZAR = "auto"
+ESCALA_COMO_CD16 = True
+PERFIL_PRELIMINAR = True
+AJUSTE_NUCLEAR = False
 
 RASTER = (".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp")
 LAMINAS = (".svs", ".ndpi", ".mrxs", ".scn", ".czi", ".vsi", ".qptiff", ".bif", ".ome.tif", ".ome.tiff")
 EXCLUIR_DIRS = {"cohorte de entrenamiento", "cohorte de validación", "cohorte de validacion", "imagenes por perfil"}
 SUFIJO = "_Ajustada"
-# MV13_5P: CD16 de EVALUACION = marcador CD16EVAL, tratado como CUALQUIER otro marcador inmune (su Macenko,
-# sus vectores en el preset CD16EVAL del 00/06, su calibracion). Carpeta Output_CD16EVAL (o Output_CD16_Evaluación)
-# -> Output_CD16EVAL_Ajustada. Nada del entrenamiento (Output_CD16_Ajustada, preset CD16) se modifica.
-# DAB de Referencia_CD16EVAL; si no existe, de Referencia_CD16 (mismo anticuerpo).
 MARCADOR_CD16_EVALUACION = "CD16EVAL"
 
 
@@ -133,57 +61,35 @@ def _norm_carpeta(n):
 
 
 def es_cd16_evaluacion(origen):
-    """Output_CD16EVAL / Output_CD16_Evaluación (con o sin acento)."""
     return re.fullmatch(r"output cd16 ?(eval|evaluacion)",
                         _norm_carpeta(os.path.basename(str(origen).rstrip("/\\")))) is not None
 
 
 PATRON_AUMENTO = re.compile(r"(?<![0-9])(4|5|10|20|40|60)[xX](?![a-zA-Z])")
-TOL_PROPORCION = 0.02        # 2 %: misma proporcion = mismo campo
-TOL_FACTOR = 0.01            # cambios < 1 % no se reescalan
+TOL_PROPORCION = 0.02
+TOL_FACTOR = 0.01
 
-# =====================================================================================================
-# MV13_5P: NORMALIZACION MACENKO QUE CONSERVA LA DAB (v2)
-# =====================================================================================================
-# Problema de la version anterior: si la hematoxilina de la imagen era de otro color (p. ej. cian en PD1)
-# y se apartaba > 25 grados de la de CD16, se usaba el vector FIJO de CD16 para separar los colores; la
-# separacion salia mal y la DAB debil se restaba (las celulas positivas debiles desaparecian).
-# Ahora, en CADA imagen:
-#   1) Hematoxilina PROPIA: se estima con los pixeles donde domina la hematoxilina (promedio, no extremos).
-#   2) DAB PROPIA si hay suficiente DAB para estimarla; si no (casi siempre en marcadores inmunes: pocas
-#      celulas positivas) se usa el color estandar de la DAB. Asi el "color" de la DAB nunca sale del ruido.
-#   3) Se prueban varias separaciones y se queda la que mejor explica los pixeles (menor error).
-#   4) La concentracion de DAB de cada pixel se COPIA tal cual; solo se cambia la hematoxilina (color e
-#      intensidad de CD16). Si escalar la hematoxilina satura pixeles oscuros, se reduce el escalado.
-#   5) VERIFICACION sobre el archivo YA GUARDADO (incluye la compresion JPEG): la DAB que leera QuPath con los
-#      vectores del PRESET se compara pixel a pixel con la DAB original -> % perdida y % ganada.
-#   6) Ademas se mide que tan confiable es la DAB de la imagen: error de la separacion y cuanto cambian los
-#      pixeles DAB+ si se usan otros vectores razonables (sensibilidad).
-#   Todo va al reporte  reporte_normalizacion_<MARCADOR>.csv  y, las que fallan o tienen aviso, a
-#   imagenes_con_fallas_normalizacion_<MARCADOR>.txt  y a  revision_normalizacion/  (imagen de comparacion).
 MACENKO_VERSION = "v2_conserva_dab"
 VECTOR_H_CD16 = (0.685, 0.701, 0.2)
 VECTOR_DAB_CD16 = (0.229, 0.551, 0.803)
 FONDO_CD16 = (239.0, 232.0, 232.0)
-ANG_MAX_H = 45.0            # hematoxilina propia aceptada hasta 45 grados de la de CD16 (PD1 cian: 28)
-ANG_MAX_DAB = 25.0          # DAB propia aceptada hasta 25 grados del color estandar
-OD_TEJIDO = 0.15            # OD total minima para considerar un pixel como tejido
-UMBRAL_DAB_PIXEL = 0.15     # OD de DAB a partir de la cual un pixel cuenta como DAB+ en la verificacion
-MIN_PIX_DAB = 300           # pixeles con DAB clara necesarios para estimar el color propio de la DAB
+ANG_MAX_H = 45.0
+ANG_MAX_DAB = 25.0
+OD_TEJIDO = 0.15
+UMBRAL_DAB_PIXEL = 0.15
+MIN_PIX_DAB = 300
 FACTOR_H_LIMITES = (0.2, 5.0)
-# criterios del reporte
-TOL_PERDIDA = 5.0           # % de pixeles DAB+ originales que dejan de serlo        -> FALLA si se supera
-TOL_GANANCIA = 5.0          # % de pixeles DAB+ nuevos (respecto a los originales)   -> FALLA si se supera
-TOL_INTENSIDAD = 10.0       # % de cambio de la intensidad media de DAB en los pixeles DAB+ -> FALLA
-ERR_SEP_AVISO = 15.0        # % de error mediano de la separacion de colores          -> AVISO
-SENSIBILIDAD_AVISO = 20.0   # % de pixeles DAB+ que cambian con otros vectores razonables -> AVISO
-MAX_PIX_ANALISIS = 600_000  # pixeles usados para estimar y verificar (submuestra regular)
-CAMBIO_MIN_DAB = 0.02       # un pixel solo cuenta como perdido / generado si su DAB cambia > 0.02 de OD
-CALIDAD_JPG_NORMALIZADA = 98  # las JPG normalizadas se guardan con mas calidad (la compresion borra DAB debil)
+TOL_PERDIDA = 5.0
+TOL_GANANCIA = 5.0
+TOL_INTENSIDAD = 10.0
+ERR_SEP_AVISO = 15.0
+SENSIBILIDAD_AVISO = 20.0
+MAX_PIX_ANALISIS = 600_000
+CAMBIO_MIN_DAB = 0.02
+CALIDAD_JPG_NORMALIZADA = 98
 
 
 def _suavizar(m, k=3):
-    """Promedio k x k (la DAB se evalua a escala de celula, como la mide QuPath, no pixel por pixel)."""
     p = k // 2
     q = np.pad(m, p, mode="edge")
     c = np.cumsum(np.cumsum(q, 0), 1)
@@ -221,7 +127,6 @@ def _od(pix, bg):
 
 
 def _separar(od, h, d):
-    """Concentraciones (n x 2, sin recortar) y error relativo de reconstruccion por pixel."""
     M = np.vstack([_unit(h), _unit(d)])
     C = od @ M.T @ np.linalg.inv(M @ M.T)
     res = np.linalg.norm(od - C @ M, axis=1) / np.maximum(np.linalg.norm(od, axis=1), 1e-9)
@@ -238,7 +143,6 @@ def _extremos_macenko(x):
 
 
 def estimar_vectores(rgb, ref_h=VECTOR_H_CD16, ref_d=VECTOR_DAB_CD16):
-    """Vectores propios de UNA imagen (hematoxilina y DAB), su fondo, intensidad de H (p99) y calidad."""
     H0, D0 = _unit(ref_h), _unit(ref_d)
     sub, _ = _submuestra(rgb)
     bg = _fondo(sub)
@@ -250,7 +154,6 @@ def estimar_vectores(rgb, ref_h=VECTOR_H_CD16, ref_d=VECTOR_DAB_CD16):
         return {"h": H0, "d": D0, "bg": bg, "max_h": 1.0, "metodo_h": "CD16 (poco tejido)",
                 "metodo_d": "estandar (poco tejido)", "n_dab": 0, "err_sep": float(np.median(res) * 100),
                 "avisos": ["poco tejido: vectores de referencia"], "n_tejido": len(x)}
-    # --- hematoxilina: extremo de Macenko asignado con las DOS referencias, luego refinado con promedio
     v1, v2 = _extremos_macenko(x)
     he = v1 if _ang(v1, H0) + _ang(v2, D0) <= _ang(v2, H0) + _ang(v1, D0) else v2
     h, metodo_h = (he, "propia") if _ang(he, H0) <= ANG_MAX_H else (H0, "CD16")
@@ -262,7 +165,6 @@ def estimar_vectores(rgb, ref_h=VECTOR_H_CD16, ref_d=VECTOR_DAB_CD16):
         hr = _unit(x[domina_h].mean(0))
         if _ang(hr, H0) <= ANG_MAX_H:
             h, metodo_h = hr, "propia"
-    # --- DAB: propia solo si hay suficientes pixeles claramente cafes
     C, _ = _separar(x, h, D0)
     rica = (C[:, 1] > 0.20) & (C[:, 1] > C[:, 0])
     n_dab = int(rica.sum())
@@ -276,7 +178,6 @@ def estimar_vectores(rgb, ref_h=VECTOR_H_CD16, ref_d=VECTOR_DAB_CD16):
             d, metodo_d = de, "propia"
         else:
             metodo_d = f"estandar (la propia salio a {_ang(de, D0):.0f} grados)"
-    # --- se queda la separacion que mejor explica los pixeles
     cands = {"elegida": (h, d), "DAB estandar": (h, D0), "vectores CD16": (H0, D0)}
     errs = {k: float(np.median(_separar(x, *v)[1])) for k, v in cands.items()}
     mejor = min(errs, key=errs.get)
@@ -286,7 +187,6 @@ def estimar_vectores(rgb, ref_h=VECTOR_H_CD16, ref_d=VECTOR_DAB_CD16):
             metodo_h = "CD16 (menor error de separacion)"
         metodo_d = "estandar (menor error de separacion)" if mejor in ("DAB estandar", "vectores CD16") else metodo_d
     C, res = _separar(x, h, d)
-    # alternativa razonable de hematoxilina (para medir la sensibilidad): pixeles con H aun mas pura
     C2, _ = _separar(x, h, d)
     pura = (C2[:, 0] > 0.20) & (C2[:, 1] < 0.02)
     h_alt = _unit(x[pura].mean(0)) if pura.sum() >= 200 else h
@@ -297,8 +197,6 @@ def estimar_vectores(rgb, ref_h=VECTOR_H_CD16, ref_d=VECTOR_DAB_CD16):
 
 
 def objetivo_macenko(rutas_h, rutas_dab):
-    """Hematoxilina (vector, intensidad, fondo) = mediana de las imagenes de CD16;
-    color de la DAB = el de Referencia_<MARCADOR> si ahi hay DAB suficiente; si no, el estandar."""
     eh = [estimar_vectores(_leer_rgb(r)) for r in rutas_h]
     ed = [estimar_vectores(_leer_rgb(r)) for r in rutas_dab] or eh
     con_dab = [e for e in ed if e["metodo_d"] == "propia"]
@@ -315,14 +213,12 @@ def _reconstruir(C, T, bg_t):
 
 
 def normalizar_conservando_dab(rgb, objetivo):
-    """(rgb normalizada uint8, info). La DAB de cada pixel se conserva; solo cambia la hematoxilina."""
     e = estimar_vectores(rgb)
     Ht, Dt = _unit(objetivo["h"]), _unit(objetivo["d"])
     bg_t = np.asarray(objetivo["bg"], float)
     M = np.vstack([e["h"], e["d"]])
     P = M.T @ np.linalg.inv(M @ M.T)
     fh = float(np.clip(objetivo["max_h"] / e["max_h"], *FACTOR_H_LIMITES))
-    # evitar saturar (pixeles negros) por escalar la hematoxilina
     sub, _ = _submuestra(rgb)
     od_s = _od(sub, e["bg"])
     C_s = np.clip(od_s @ P, 0, None)
@@ -345,8 +241,6 @@ def normalizar_conservando_dab(rgb, objetivo):
 
 
 def verificar_dab(rgb_orig, rgb_guardada, e, objetivo):
-    """Compara la DAB original (vectores propios) con la que leera QuPath en la imagen GUARDADA (vectores del
-    PRESET = objetivo), pixel a pixel. Tambien mide la confiabilidad de la DAB original."""
     a, paso = _submuestra(rgb_orig)
     b = rgb_guardada[::paso, ::paso][:a.shape[0], :a.shape[1]]
     od_a = _od(a, e["bg"])
@@ -354,14 +248,13 @@ def verificar_dab(rgb_orig, rgb_guardada, e, objetivo):
     Ca, res = _separar(od_a, e["h"], e["d"])
     Cb, _ = _separar(_od(b, np.asarray(objetivo["bg"], float)), objetivo["h"], objetivo["d"])
     forma = a.shape[:2]
-    suave = lambda c: _suavizar(np.clip(c, 0, None).reshape(forma)).ravel()   # escala de celula, no de pixel
+    suave = lambda c: _suavizar(np.clip(c, 0, None).reshape(forma)).ravel()
     da, db = suave(Ca[:, 1]), suave(Cb[:, 1])
     pos_a, pos_b = (da > UMBRAL_DAB_PIXEL) & tejido, (db > UMBRAL_DAB_PIXEL) & tejido
     n_a, n_tej = int(pos_a.sum()), max(int(tejido.sum()), 1)
     perdida = 100 * float((pos_a & ~pos_b & (da - db > CAMBIO_MIN_DAB)).sum()) / max(n_a, 1)
     ganancia = 100 * float((~pos_a & pos_b & (db - da > CAMBIO_MIN_DAB)).sum()) / max(n_a, 1)
     inten = 100 * (float(db[pos_a].mean()) / float(da[pos_a].mean()) - 1) if n_a else 0.0
-    # sensibilidad: pixeles DAB+ que cambian con otros vectores razonables (H de Macenko, DAB estandar)
     sens = 0.0
     for h2, d2 in ((e["h"], e.get("_d_alt", e["d"])), (e.get("_h_alt", e["h"]), e["d"])):
         if _ang(h2, e["h"]) < 0.5 and _ang(d2, e["d"]) < 0.5:
@@ -371,13 +264,13 @@ def verificar_dab(rgb_orig, rgb_guardada, e, objetivo):
         p2 = (d2s > UMBRAL_DAB_PIXEL) & tejido
         sens = max(sens, 100 * float(((p2 != pos_a) & (np.abs(d2s - da) > CAMBIO_MIN_DAB)).sum()) / max(n_a, 1))
     err_dab = float(np.median(res[pos_a]) * 100) if n_a else float("nan")
-    mapa = np.full(forma + (3,), 255, np.uint8)                  # para la imagen de revision
+    mapa = np.full(forma + (3,), 255, np.uint8)
     pa, pb = pos_a.reshape(forma), pos_b.reshape(forma)
     perd = (pos_a & ~pos_b & (da - db > CAMBIO_MIN_DAB)).reshape(forma)
     gan = (~pos_a & pos_b & (db - da > CAMBIO_MIN_DAB)).reshape(forma)
-    mapa[pa | pb] = (150, 110, 60)        # DAB conservada (cafe)
-    mapa[perd] = (230, 30, 30)            # DAB perdida (rojo)
-    mapa[gan] = (30, 170, 30)             # DAB generada (verde)
+    mapa[pa | pb] = (150, 110, 60)
+    mapa[perd] = (230, 30, 30)
+    mapa[gan] = (30, 170, 30)
     return {"dab_original_pct_tejido": round(100 * n_a / n_tej, 3),
             "dab_normalizada_pct_tejido": round(100 * float(pos_b.sum()) / n_tej, 3),
             "dab_perdida_pct": round(perdida, 2), "dab_generada_pct": round(ganancia, 2),
@@ -414,7 +307,6 @@ def estado_normalizacion(v, info):
 
 
 def imagen_revision(v, ruta_png, titulo):
-    """original | normalizada | mapa (cafe = DAB conservada, rojo = perdida, verde = generada)."""
     try:
         from PIL import ImageDraw
         tiras = [v["_a"], v["_b"], v["_mapa"]]
@@ -430,7 +322,6 @@ def imagen_revision(v, ruta_png, titulo):
         lienzo.save(ruta_png)
     except Exception as ex:
         print(f"[000]   (no se pudo guardar la imagen de revision: {ex})")
-
 
 
 def es_lamina(nombre):
@@ -505,7 +396,6 @@ def tamano(ruta):
 
 
 def escala_nuclear(ruta):
-    """Tamano tipico de los nucleos (px), estable ante el aumento (LoG de la hematoxilina)."""
     try:
         import ts_common as tc
         with Image.open(ruta) as im:
@@ -528,7 +418,7 @@ def guardar(im, dst, info, factor, calidad_jpg=95):
     dpi = info.get("dpi")
     if dpi:
         try:
-            kw["dpi"] = (float(dpi[0]) * factor, float(dpi[1]) * factor)   # mas pixeles en el mismo campo
+            kw["dpi"] = (float(dpi[0]) * factor, float(dpi[1]) * factor)
         except Exception:
             pass
     if ext in (".jpg", ".jpeg"):
@@ -542,11 +432,10 @@ def guardar(im, dst, info, factor, calidad_jpg=95):
 
 
 def nombre_marcador(origen, args):
-    """MV13_5P_Inmunes: nombre canonico (Lag-3 -> LAG3, FoxP3 -> FOXP3, CD279 -> PD1), el mismo que usan 00/04m/06."""
     import ts_common as tc
     canon = getattr(tc, "canonizar_marcador", lambda m: str(m).strip().upper().replace("-", ""))
     reconocer = getattr(tc, "reconocer_marcador", lambda n: None)
-    if es_cd16_evaluacion(origen):          # MV13_5P: Output_CD16EVAL / Output_CD16_Evaluación -> CD16EVAL
+    if es_cd16_evaluacion(origen):
         return MARCADOR_CD16_EVALUACION
     if args.marcador:
         return canon(args.marcador)
@@ -567,7 +456,6 @@ def tipo_de(marcador, forzado=None):
 
 
 def buscar_carpeta(nombre, origen):
-    """Carpeta 'nombre' (sin distinguir mayusculas) junto a Output_X, dentro, o en la de scripts."""
     bases = [os.path.dirname(origen.rstrip("/\\")), origen, os.getcwd(), os.path.dirname(os.path.abspath(__file__)),
              os.path.dirname(os.path.dirname(origen.rstrip("/\\")))]
     for b in dict.fromkeys(bases):
@@ -577,7 +465,6 @@ def buscar_carpeta(nombre, origen):
                     return os.path.join(b, d)
         except Exception:
             pass
-    # MV13_5P_Inmunes: Referencia_Lag-3 / Referencia_FoxP3 valen para LAG3 / FOXP3 (mismo marcador escrito distinto)
     if nombre.lower().startswith("referencia_"):
         import ts_common as tc
         if not hasattr(tc, "canonizar_marcador"):
@@ -599,14 +486,13 @@ def imagenes_de(carpeta, maximo=8):
     for raiz, dirs, archivos in os.walk(carpeta):
         dirs[:] = [d for d in dirs if not d.startswith(".") and not d.lower().startswith("qupath")]
         out += [os.path.join(raiz, a) for a in sorted(archivos) if es_imagen(a) and not es_lamina(a)]
-    if len(out) > maximo:                       # muestra repartida, reproducible
+    if len(out) > maximo:
         idx = np.linspace(0, len(out) - 1, maximo).round().astype(int)
         out = [out[i] for i in idx]
     return out
 
 
 def referencia_cd16(origen):
-    """(ancho_ref, alto_ref, aumento, carpeta) del 000 de CD16, o None."""
     c = buscar_carpeta("Output_CD16" + SUFIJO, origen)
     if not c:
         return None
@@ -630,7 +516,6 @@ def referencia_cd16(origen):
 
 
 def preparar_macenko(origen, marcador):
-    """Objetivo de normalizacion o (None, motivo)."""
     import ts_common as tc
     ref_m = buscar_carpeta(f"Referencia_{marcador}", origen)
     if not ref_m:
@@ -657,13 +542,12 @@ def preparar_macenko(origen, marcador):
 
 
 def normalizar_archivo(ruta, objetivo, carpeta_revision=None, nombre_rel=""):
-    """Normaliza la imagen (ya reescalada) conservando la DAB y VERIFICA el archivo guardado."""
     with Image.open(ruta) as im:
         info = dict(im.info)
         rgb = np.asarray(im.convert("RGB"))
     out, inf = normalizar_conservando_dab(rgb, objetivo)
     guardar(Image.fromarray(out), ruta, info, 1.0, calidad_jpg=CALIDAD_JPG_NORMALIZADA)
-    v = verificar_dab(rgb, _leer_rgb(ruta), inf["_e"], objetivo)      # lo que realmente quedo en disco
+    v = verificar_dab(rgb, _leer_rgb(ruta), inf["_e"], objetivo)
     estado, motivo = estado_normalizacion(v, inf)
     fila = {"macenko": "si", "macenko_version": objetivo.get("version", MACENKO_VERSION), "normalizacion_estado": estado,
             "normalizacion_motivo": motivo, "macenko_factor_h": inf["factor_h"], "macenko_ang_h": inf["ang_h"],
@@ -678,7 +562,6 @@ def normalizar_archivo(ruta, objetivo, carpeta_revision=None, nombre_rel=""):
 
 
 def reporte_normalizacion(R, destino, marcador):
-    """reporte_normalizacion_<M>.csv (todas) + imagenes_con_fallas_normalizacion_<M>.txt (FALLA / AVISO)."""
     cols = ["imagen", "subcarpeta", "normalizacion_estado", "normalizacion_motivo", "dab_perdida_pct",
             "dab_generada_pct", "cambio_intensidad_dab_pct", "dab_original_pct_tejido", "dab_normalizada_pct_tejido",
             "error_separacion_pct", "error_separacion_en_dab_pct", "sensibilidad_dab_pct", "hematoxilina_usada",
@@ -734,7 +617,6 @@ def reporte_normalizacion(R, destino, marcador):
 
 
 def correccion_nuclear(validas, w_ref, h_ref, origen, tol=0.10, maximo=6):
-    """{(w, h): factor extra} para los tamanos distintos al nativo, igualando el tamano nuclear a CD16."""
     import ts_common as tc
     c16 = buscar_carpeta("Output_CD16" + SUFIJO, origen)
     if not c16:
@@ -770,7 +652,6 @@ def correccion_nuclear(validas, w_ref, h_ref, origen, tol=0.10, maximo=6):
 
 
 def comparar_escala_cd16(destino, origen):
-    """Tamano nuclear tipico (px) de este marcador vs CD16 ajustada."""
     import ts_common as tc
     c16 = buscar_carpeta("Output_CD16" + SUFIJO, origen)
     if not c16 or os.path.abspath(c16) == os.path.abspath(destino):
@@ -832,7 +713,7 @@ def main():
     if not imagenes:
         sys.exit("[000] No hay imagenes.")
     marcador = nombre_marcador(origen, args)
-    eval16 = es_cd16_evaluacion(origen)     # MV13_5P: CD16 de evaluacion (el entrenamiento no se toca)
+    eval16 = es_cd16_evaluacion(origen)
     if eval16:
         if _norm_carpeta(os.path.basename(destino)) == "output cd16 ajustada":
             sys.exit("[000] El destino seria Output_CD16_Ajustada (ENTRENAMIENTO): no se escribe ahi. "
@@ -854,7 +735,7 @@ def main():
         if objetivo is None and eval16 and buscar_carpeta("Referencia_CD16", origen):
             print(f"[000] No hay Referencia_{marcador}: la DAB se toma de Referencia_CD16 (mismo anticuerpo).")
             objetivo, motivo = preparar_macenko(origen, "CD16")
-        if objetivo is not None and eval16:      # version propia: rehace lo que hicieron las pruebas anteriores
+        if objetivo is not None and eval16:
             objetivo["version"] = MACENKO_VERSION + "_" + MARCADOR_CD16_EVALUACION
         if objetivo is None:
             sys.exit(f"[000] Normalizacion: {motivo}")
@@ -873,7 +754,6 @@ def main():
     validas = {r: t for r, t in tam.items() if t}
     if not validas:
         sys.exit("[000] Ninguna imagen se pudo abrir (solo laminas completas?).")
-    # referencia: tamano mas comun (y su proporcion)
     cnt = Counter(validas.values())
     frecuentes = [t for t, n in cnt.items() if n >= max(1, 0.05 * len(validas))] or list(cnt)
     w_ref, h_ref = max(frecuentes, key=lambda t: (t[0] * t[1], cnt[t]))
@@ -892,7 +772,6 @@ def main():
     corr_nuc = {}
     if marcador != "CD16" and AJUSTE_NUCLEAR and not args.ancho and ref16:
         corr_nuc = correccion_nuclear(validas, w_ref, h_ref, origen)
-    # escala nuclear tipica de las imagenes que YA estan a la referencia (para las de otra proporcion)
     sig_ref = None
     raras = [r for r, (w, h) in validas.items() if abs((w / h) / prop_ref - 1) > TOL_PROPORCION]
     if raras:
@@ -995,7 +874,6 @@ def main():
     R = pd.DataFrame(filas)
     R.to_csv(reg_f, index=False, encoding="utf-8-sig")
     print(f"\n[000] Reescaladas: {n_hechas} | copiadas sin cambio: {n_igual} | ya estaban hechas: {n_salto}")
-    # verificacion: cada imagen original tiene su copia con el MISMO nombre y subcarpeta
     faltan = [os.path.relpath(r, origen) for r in imagenes
               if not os.path.exists(os.path.join(destino, os.path.relpath(r, origen)))]
     if faltan:

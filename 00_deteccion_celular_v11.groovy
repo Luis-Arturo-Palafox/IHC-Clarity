@@ -1,126 +1,3 @@
-/**
- * =====================================================================
- *  00_deteccion_celular_v11.groovy   (v11.3 | QuPath 0.7.0 | IHC H-DAB | MV12.3, todos los marcadores: cambia PRESET)
- *
- *  v11.3 (MV12.3) -- UN MODELO DE CD16 PARA TODOS LOS MARCADORES
- *  --------------------------------------------------------------
- *   Cada PRESET dice su TIPO:
- *     inmune    (CD16, CD56, CD8, FOXP3...): imagenes normalizadas con Macenko en el 000 ->
- *               se detecta y se mide con TUS vectores fijos (iguales para todas las imagenes).
- *     molecular (MICA, PODN, IL22RA2, S100B): imagenes SIN normalizar (1+/2+/3+ intactos) ->
- *               se DETECTA con vectores estimados en cada imagen; la DAB se mide con TUS
- *               vectores fijos (los mismos del 06); y la HEMATOXILINA que usa el modelo se mide
- *               con los vectores de la imagen (VECTORES_RASGOS), para que el modelo entrenado
- *               con CD16 vea los nucleos sin que la DAB ni el tono de la tincion la cambien.
- *   Se guardan las 3 versiones de la hematoxilina (control / imagen / CD16) y el 04m elige.
- *  StarDist (dsb2018) + deconvolucion HIBRIDA + filtros de calidad
- * =====================================================================
- *
- *  POR QUE ESTE Y NO EL WATERSHED ("Listo_Deteccion_Celular_ajustada")
- *  -------------------------------------------------------------------
- *  Se compararon los dos detectores sobre las 7 imagenes de prueba (emulados
- *  en Python con el MISMO modelo .pb de QuPath) y con el modelo v10 aguas
- *  abajo (ver REPORTE_VALIDACION). El Watershed fragmenta los nucleos
- *  tumorales grandes y palidos en 2-4 trozos y genera detritos sobre las
- *  fibras del estroma; eso destruye justo la morfologia (tamano, forma,
- *  empaquetamiento) de la que depende la clasificacion cuando NO hay DAB.
- *  StarDist entrega contornos nucleares completos y suaves.
- *
- *  QUE CAMBIA RESPECTO A "3_Script_definitivo_Hibrido..." (MICA)
- *  -------------------------------------------------------------
- *   1. NO borra tus anotaciones (el hibrido hacia clearAnnotations(): se
- *      perdian las regiones Tumor/Stroma con las que 01 etiqueta). Usa una
- *      anotacion temporal de imagen completa y la quita al final.
- *   2. Vectores de CONTROL seleccionables (PODN por defecto = los calibrados
- *      en Listo_Deteccion y 06_positividad_DAB). Con los vectores MICA, en
- *      4 de 7 imagenes PODN el DAB estimado se apartaba >20 grados y la
- *      estimacion se descartaba: se detectaba con una hematoxilina que no
- *      corresponde a la tincion.
- *   3. Para DETECTAR se usa el fondo real del vidrio (estimado de la imagen)
- *      + vectores estimados por imagen. Para MEDIR se usan los vectores de
- *      CONTROL tal cual (mismo fondo que 06), asi los umbrales DAB 1+/2+/3+
- *      siguen significando lo mismo en toda la cohorte.
- *   4. Mide media, desv. estandar, min y max por compartimento (textura
- *      nuclear) + todas las medidas de forma.
- *   5. No clasifica por DAB ni dibuja anillos de citoplasma (eso confundia la
- *      deteccion de correcciones en 01 y metia objetos extra).
- *
- *  AJUSTE CD16 (v10.1) -- celulas que quedaban sin detectar
- *  ---------------------------------------------------------
- *   a) FILTRO DE CONTRASTE CORREGIDO (causa principal). El entorno del nucleo
- *      era una caja que INCLUIA a los nucleos vecinos: en un nido compacto un
- *      nucleo palido (vesicular) es "mas claro que su entorno" y se borraba
- *      como si fuera un hueco. Probado en nidos solidos: la version vieja
- *      borraba 7-15% de los nucleos tumorales; la nueva ~0.3%. Ahora el
- *      entorno solo cuenta pixeles que NO son nucleo (mascara de nucleos).
- *   b) SEGUNDA PASADA de StarDist con umbral bajo: solo agrega nucleos que no
- *      se solapan con los ya detectados y que son GRANDES (tumorales palidos),
- *      asi no mete ruido chico en el estroma.
- *   c) PROTECCION: una deteccion con probabilidad StarDist alta no se borra
- *      por el filtro de contraste (v11.1: SI se borra si no tiene hematoxilina).
- *   e) RESCATE DAB: celulas CD16+ con DAB tan intenso que tapa el nucleo (el
- *      canal de hematoxilina no las ve). Se buscan manchas DAB de tamano
- *      celular que no pisan ningun nucleo detectado y se agregan como celula.
- *      Quedan marcadas con 'Rescatada DAB' = 1 para auditarlas.
- *   d) MODO_DIAGNOSTICO: en vez de borrar, marca lo descartado con una clase
- *      "Descartada: <motivo>" para ver en QuPath que filtro quita que.
- *
- *  v11 -- NUCLEOS PARTIDOS EN 2 O MAS DETECCIONES (nucleos tumorales grandes
- *  y palidos, cromatina vesicular)
- *  -----------------------------------------------------------------------
- *   f) CORREGIDO: la 2a pasada solo comparaba contra la 1a pasada, no contra
- *      lo que ella misma iba agregando: dos trozos del MISMO nucleo palido
- *      podian entrar los dos (contornos encimados). Ahora se procesan de mayor
- *      a menor probabilidad y no se aceptan solapes entre ellos.
- *   g) REEMPLAZO: si la 2a pasada ve el nucleo palido ENTERO (convexo, tamano
- *      plausible) y adentro la 1a pasada tenia 2+ trozos, se queda el nucleo
- *      entero y se quitan los trozos.
- *   h) FUSION DE FRAGMENTOS: dos o mas detecciones que se tocan se unen en un
- *      solo nucleo si TODO esto se cumple: la union es convexa (un ovalo, no
- *      un "8"), el contacto entre ellas es largo, la union no es alargada ni
- *      mas grande que AREA_MAX_FUSION x la mediana, y la linea entre los trozos
- *      NO es mas palida que su interior (entre dos nucleos distintos casi
- *      siempre hay una linea clara). Medida nueva: 'Fragmentos fusionados'.
- *      Con MODO_DIAGNOSTICO = true las fusionadas quedan con clase "Fusionada".
- *      Casquetes: un trozo chico y aplanado pegado a un nucleo se une aunque
- *      la linea no sea oscura (un linfocito redondo pegado NO se une).
- *   i) CITOPLASMA ADAPTATIVO: el anillo de citoplasma depende del nucleo:
- *      delgado en nucleos pequenos/fusiformes (linfocitos, fibroblastos) y
- *      amplio en nucleos grandes (tumorales). Validado deja-un-paciente-fuera
- *      en 13 imagenes: exactitud 0.845 -> 0.869 (PODN 0.86 -> 0.90).
- *   j) NORMALIZACION_GLOBAL (opcional): StarDist normaliza el contraste por
- *      mosaico; en un mosaico lleno de nucleos palidos eso exagera la textura
- *      de la cromatina y favorece los cortes. true = normaliza con toda la
- *      imagen (si tu version de QuPath/StarDist lo permite).
- *
- *  v11.1 -- SOLO ES CELULA LO QUE TIENE HEMATOXILINA EN EL NUCLEO
- *  ---------------------------------------------------------------
- *   k) Toda deteccion cuyo nucleo NO muestra hematoxilina se considera
- *      ARTEFACTO y se borra, sin excepciones: ya no se salvan por tener DAB
- *      ni por tener probabilidad StarDist alta. Un nucleo "tiene hematoxilina"
- *      si cumple las dos condiciones (vectores de CONTROL):
- *        1. hematoxilina media del nucleo >= max(FRACCION_HEMATOX_MIN x mediana
- *           de la imagen, ABS_HEMATOX_MIN)
- *        2. al menos FRACCION_PIXELES_H_MIN de sus pixeles con hematoxilina por
- *           encima de ese mismo umbral (evita que una mancha chica oscura haga
- *           pasar como nucleo a un detrito, pliegue o deposito de DAB)
- *      Opcional: EXIGIR_CONTRASTE_H = true pide ademas que el nucleo sea mas
- *      azul que su citoplasma.
- *      Medida nueva (control de calidad, no es variable del modelo):
- *      'Hematoxilina: fraccion del nucleo'.
- *      RESCATE_DAB queda en false: esas celulas, por definicion, no muestran
- *      hematoxilina. Si lo activas, las rescatadas tambien deben pasar el filtro.
- *      CONSERVAR_DAB_SIN_HEMATOXILINA = true regresa al criterio anterior
- *      (un objeto DAB+ sin hematoxilina se conserva).
- *   l) PROTECCION DE TUS ROIs: la anotacion temporal se agrega directo bajo la
- *      raiz (no "adopta" tus anotaciones como hijas), y al final se comprueba
- *      que todas tus anotaciones sigan en la imagen; si faltara alguna, se
- *      vuelve a poner. Lo mismo si el script se interrumpe con un error.
- *
- *  Uso: Run -> Run for project. Requiere el modelo StarDist dsb2018.
- *    https://raw.githubusercontent.com/qupath/models/main/stardist/dsb2018_heavy_augment.pb
- * =====================================================================
- */
 import qupath.ext.stardist.StarDist2D
 import qupath.lib.images.servers.ColorTransforms
 import qupath.lib.objects.PathObjects
@@ -132,12 +9,8 @@ import qupath.lib.analysis.algorithms.EstimateStainVectors
 import qupath.lib.color.StainVector
 import qupath.lib.color.ColorDeconvolutionStains
 
-// =====================================================================
-//  PARAMETROS
-// =====================================================================
 def RUTA_MODELO = 'C:/Users/Grupo Inmuno Cibo/OneDrive/Escritorio/QuPath-v0.7.0-Windows/CQuPathmodels/dsb2018_heavy_augment.pb'
 
-// Vectores de CONTROL (para MEDIR). Elige el preset del marcador.
 def PRESET = 'CD25'
 def PRESETS = [
     'PODN'    : [tipo: 'molecular', h: [0.728, 0.627, 0.276],
@@ -147,8 +20,6 @@ def PRESETS = [
                  d: [0.39088902514176027, 0.6403535370061665, 0.6611755573729391],
                  bg: [183, 173, 200]],
     'CD16'    : [tipo: 'inmune', h: [0.685, 0.701, 0.2], d: [0.229, 0.551, 0.803], bg: [239, 232, 232]],
-    // Inmunes nuevos: vectores de CD16 como PUNTO DE PARTIDA (mismo cromogeno/escaner).
-    // Si tu tincion se ve distinta, estima vectores en QuPath y reemplazalos (ver guia).
     'CD56'    : [tipo: 'inmune', h: [0.714, 0.679, 0.168], d: [0.248, 0.608, 0.754], bg: [240, 231, 218]],
     'CD161'   : [tipo: 'inmune', h: [0.711, 0.668, 0.22], d: [0.442, 0.687, 0.576], bg: [233, 222, 229]],
     'CD4'     : [tipo: 'inmune', h: [0.685, 0.701, 0.2], d: [0.229, 0.551, 0.803], bg: [239, 232, 232]],
@@ -157,23 +28,13 @@ def PRESETS = [
     'TIM3'    : [tipo: 'inmune', h: [0.685, 0.701, 0.2], d: [0.229, 0.551, 0.803], bg: [239, 232, 232]],
     'FOXP3'   : [tipo: 'inmune', h: [0.7119, 0.6613, 0.2364], d: [0.2116, 0.5824, 0.7848], bg: [247, 242, 243]],
     'CTLA4'   : [tipo: 'inmune', h: [0.685, 0.701, 0.2], d: [0.229, 0.551, 0.803], bg: [239, 232, 232]],
-    // PD1: vectores que imprimio el 000 (Output_PD1_Ajustada/objetivo_macenko_PD1.json); iguales en el 06
     'PD1'     : [tipo: 'inmune', h: [0.7119, 0.6613, 0.2364], d: [0.2289, 0.5508, 0.8027], bg: [247, 242, 243]],
-    // CD28 y CD25: vectores de CD16 como punto de partida -> reemplazalos por los que imprime el 000 (iguales en el 06)
     'CD28'    : [tipo: 'inmune', h: [0.685, 0.701, 0.2], d: [0.229, 0.551, 0.803], bg: [239, 232, 232]],
     'CD25'    : [tipo: 'inmune', h: [0.6386, 0.7042, 0.3103], d: [0.1199, 0.4636, 0.8779], bg: [253, 252, 252]],
-    // CD16EVAL = CD16 de EVALUACION (marcador aparte; el preset 'CD16' es el del entrenamiento y NO se toca).
-    // Vectores de CD16 como punto de partida -> reemplazalos por los que imprime el 000 (iguales en el 06)
     'CD16EVAL': [tipo: 'inmune', h: [0.7119, 0.6613, 0.2364], d: [0.209, 0.5533, 0.8063], bg: [247, 242, 243]],
-    // Moleculares: mismos vectores que su preset en 06_positividad
     'MICA'    : [tipo: 'molecular', h: [0.943, 0.301, 0.139], d: [0.31, 0.472, 0.825], bg: [226, 220, 205]],
     'S100B'   : [tipo: 'molecular', h: [0.651, 0.701, 0.290], d: [0.269, 0.568, 0.778], bg: [255, 255, 255]],
 ]
-// MV12.2: marcador NUEVO sin preset -> se parte de los vectores de CD16 y se ESTIMAN por imagen con mas
-// tolerancia (35 grados). Sirve para DETECTAR (el modelo tumor/estroma no usa DAB); para medir positividad
-// DAB (06) calibra antes sus vectores en QuPath (Analyze > Estimate stain vectors) y agregalo aqui.
-// MV13_5P: proyecto de CD16 de EVALUACION (carpeta Output_CD16EVAL / Output_CD16_Evaluación) -> marcador CD16EVAL.
-// El preset 'CD16' es el del ENTRENAMIENTO y no se usa para la evaluacion.
 def esCarpetaCD16Eval = { String ruta ->
     (ruta ?: '').split(/[\\\/]+/).any { String parte ->
         String n = java.text.Normalizer.normalize(parte, java.text.Normalizer.Form.NFD).replaceAll(/\p{M}/, '')
@@ -197,106 +58,69 @@ if (!PRESETS.containsKey(PRESET)) {
     PRESETS[PRESET] = PRESETS['CD16']; PRESET_NUEVO = true
 }
 
-// MV12.3: TIPO del marcador. 'auto' = el del preset ('inmune' o 'molecular').
-// Un marcador NUEVO sin preset: escribe aqui 'inmune' o 'molecular'.
 def TIPO_MARCADOR = 'auto'
 String TIPO = (TIPO_MARCADOR != 'auto') ? TIPO_MARCADOR : (PRESET_NUEVO ? 'molecular' : (PRESETS[PRESET].tipo ?: 'inmune'))
 if (PRESET_NUEVO && TIPO_MARCADOR == 'auto')
     println 'AVISO: marcador nuevo sin TIPO: se trata como molecular (sin normalizar, vectores por imagen). ' +
             "Si es inmune escribe TIPO_MARCADOR = 'inmune'."
 println '   Marcador ' + PRESET + ' | tipo: ' + TIPO
-// Vector H de CD16 (el del ENTRENAMIENTO del modelo): define el "espacio de CD16" de la hematoxilina
 def H_CD16 = [0.685, 0.701, 0.2]
-// Hematoxilina que usa el MODELO. 'auto': molecular -> 'imagen' (vectores estimados en cada imagen);
-// inmune -> 'control' (imagenes ya normalizadas con Macenko). Opciones: 'imagen', 'CD16', 'control'.
-// Se guardan siempre los 3 y el 04m elige el que mas se parece a CD16.
 def VECTORES_RASGOS = 'auto'
 
-// true (por defecto) = en cada corrida se BORRAN todas las detecciones
-// anteriores (celulas, anillos de citoplasma, etc.) y se reemplazan por el
-// analisis nuevo. Tus ROIs / anotaciones (Tumor, Stroma, las que dibujes) NO
-// se tocan. OJO: se pierden las clases que hayas corregido a mano en celulas
-// individuales; las correcciones hechas con anotaciones de region se conservan.
-// false = si la imagen ya tiene celulas, no hace nada.
 boolean FORZAR_REDETECCION = true
 
-// StarDist
-double PROB_UMBRAL = 0.40       // 0.35 recupera mas nucleos palidos; 0.45 si hay falsos
-// Segunda pasada (nucleos palidos grandes que la primera no vio)
+double PROB_UMBRAL = 0.40
 boolean SEGUNDA_PASADA = true
-double PROB_UMBRAL_2 = 0.20     // umbral bajo solo para la segunda pasada
-double AREA_MIN_REL_2 = 1.3     // solo se agregan si area >= 1.3 x mediana de la 1a pasada
-double SOLAPE_MAX_2 = 0.15      // fraccion maxima del nucleo nuevo que puede pisar uno existente
-// Rescate de celulas DAB+ intensas cuyo nucleo no se ve en hematoxilina.
-// v11.1: false por defecto (sin hematoxilina en el nucleo = artefacto). Si lo
-// pones en true, las rescatadas igual deben pasar el filtro de hematoxilina.
+double PROB_UMBRAL_2 = 0.20
+double AREA_MIN_REL_2 = 1.3
+double SOLAPE_MAX_2 = 0.15
 boolean RESCATE_DAB = false
-double RESCATE_DAB_UMBRAL = 0.30    // OD DAB (vectores de control) tras suavizado; 0.25 = mas agresivo
-double RESCATE_AREA_MIN_REL = 0.5   // area de la mancha en multiplos de la mediana nuclear
-double RESCATE_AREA_MAX_REL = 4.0   // manchas mas grandes = cumulos / tincion difusa: se omiten
-// ---- v11: nucleos partidos en varias detecciones ----
-boolean FUSIONAR_FRAGMENTOS = true   // une trozos de un mismo nucleo (ver h)
-boolean REEMPLAZAR_FRAGMENTOS = true // la 2a pasada reemplaza trozos por el nucleo entero (ver g)
-double SOLIDEZ_FUSION = 0.92         // la union debe ser convexa: 0.90 = mas fusiones, 0.94 = menos
-double CUELLO_FUSION = 0.60          // contacto entre trozos (x diametro del menor); 0.7 = mas estricto
-double AREA_MAX_FUSION = 6.0         // la union no supera 6 x la mediana del area nuclear
-double ALARGAMIENTO_MIN = 0.35       // ancho/largo minimo de la union (evita unir cadenas de nucleos)
-double JUNTA_MIN = 1.00              // tincion en la linea entre trozos / interior: 0.95 = mas fusiones, 1.05 = menos
-double CIERRE_FUSION_PX = 1.5        // rellena la rendija entre trozos al unirlos (px)
-// "Casquete": trozo pequeno y aplanado pegado a un nucleo (borde recortado del mismo nucleo).
-// Se une aunque la linea entre ellos no sea tan oscura. Un linfocito redondo pegado NO cuenta.
+double RESCATE_DAB_UMBRAL = 0.30
+double RESCATE_AREA_MIN_REL = 0.5
+double RESCATE_AREA_MAX_REL = 4.0
+boolean FUSIONAR_FRAGMENTOS = true
+boolean REEMPLAZAR_FRAGMENTOS = true
+double SOLIDEZ_FUSION = 0.92
+double CUELLO_FUSION = 0.60
+double AREA_MAX_FUSION = 6.0
+double ALARGAMIENTO_MIN = 0.35
+double JUNTA_MIN = 1.00
+double CIERRE_FUSION_PX = 1.5
 boolean FUSIONAR_CASQUETES = true
-double CASQUETE_AREA_REL = 0.8       // area del trozo <= 0.8 x A_ref (mas chico que un linfocito)
-double CASQUETE_REDONDEZ_MAX = 0.6   // ancho/largo del trozo < 0.6 (aplanado, no redondo)
-boolean NORMALIZACION_GLOBAL = false // ver j); prueba true si siguen apareciendo cortes
-// Detecciones con probabilidad StarDist >= esto no se borran por el filtro de CONTRASTE.
-// v11.1: el filtro de HEMATOXILINA no tiene excepciones (sin hematoxilina = artefacto).
+double CASQUETE_AREA_REL = 0.8
+double CASQUETE_REDONDEZ_MAX = 0.6
+boolean NORMALIZACION_GLOBAL = false
 double PROB_PROTEGIDA = 0.60
-// true = no borra nada: marca "Descartada: <motivo>" para revisar en QuPath.
-// Usalo en 1-2 imagenes, revisa, y vuelve a false para correr el proyecto.
 boolean MODO_DIAGNOSTICO = false
 double NORM_MIN = 1.0, NORM_MAX = 99.0
-double ENVOLVENTE_MAX = 20.0    // territorio maximo (px) para repartir sin solape
+double ENVOLVENTE_MAX = 20.0
 double LIMITE_ESCALA = 2.0
 
-// Estimacion de vectores por imagen (solo para DETECTAR)
-// MV12.3: 'auto' = molecular -> estima por imagen (sin normalizar); inmune -> tus vectores fijos
-// (las imagenes ya vienen normalizadas con Macenko por el 000). true / false para forzarlo.
 def ESTIMAR_VECTORES_MODO = 'auto'
 boolean ESTIMAR_VECTORES = (ESTIMAR_VECTORES_MODO == 'auto') ? (TIPO == 'molecular') : (ESTIMAR_VECTORES_MODO.toString() == 'true')
 double EST_DOWNSAMPLE = 8.0
 double EST_ANGULO_MAX = 20.0
 if (PRESET_NUEVO) EST_ANGULO_MAX = 35.0
 
-// Cuerpo celular: nucleo + expansion, recortada al territorio
-// v11: CITOPLASMA ADAPTATIVO. El ancho del citoplasma depende del nucleo:
-//   nucleo pequeno (linfocito, fibroblasto, ~A_ref)  -> anillo delgado (CITO_MIN_REL x radio de referencia)
-//   nucleo grande (tumoral, >= CITO_TAMANO_GRANDE x A_ref) -> anillo amplio (CITO_MAX_REL x radio de referencia)
-//   nucleo alargado (fusiforme) -> el anillo se adelgaza hasta la mitad
-// A_ref = mediana del area del 30% de nucleos mas chicos de la imagen (igual que 02),
-// asi funciona igual a 10X o 20X. false = expansion fija EXPANSION_CITO (como antes).
 boolean CITOPLASMA_ADAPTATIVO = true
-double CITO_MIN_REL = 0.4          // x radio de referencia (con d_ref ~7.6 px -> ~1.5 px)
-double CITO_MAX_REL = 1.6          // x radio de referencia (-> ~6 px)
-double CITO_TAMANO_GRANDE = 2.5    // area nuclear / A_ref a la que se llega al maximo
-double EXPANSION_CITO = 4.0        // solo si CITOPLASMA_ADAPTATIVO = false
+double CITO_MIN_REL = 0.4
+double CITO_MAX_REL = 1.6
+double CITO_TAMANO_GRANDE = 2.5
+double EXPANSION_CITO = 4.0
 double REDONDEO_PX = 1.0
 
-// Filtros de calidad
 double AREA_MIN_NUCLEO_PX = 30
-// ---- v11.1: SOLO es celula lo que tiene HEMATOXILINA en el nucleo (ver k) ----
 boolean EXIGIR_HEMATOXILINA = true
-double FRACCION_HEMATOX_MIN = 0.25    // H media del nucleo >= 0.25 x mediana de la imagen ...
-double ABS_HEMATOX_MIN = 0.03         // ... y >= 0.03 OD. Sube a 0.30 / 0.05 si aun pasan detritos
-double FRACCION_PIXELES_H_MIN = 0.30  // >= 30% de los pixeles del nucleo con hematoxilina (0.5 = mas estricto)
-boolean EXIGIR_CONTRASTE_H = false    // true = ademas, H del nucleo >= H del citoplasma + CONTRASTE_H_MIN
+double FRACCION_HEMATOX_MIN = 0.25
+double ABS_HEMATOX_MIN = 0.03
+double FRACCION_PIXELES_H_MIN = 0.30
+boolean EXIGIR_CONTRASTE_H = false
 double CONTRASTE_H_MIN = 0.0
-boolean CONSERVAR_DAB_SIN_HEMATOXILINA = false  // true = criterio anterior: DAB+ sin hematoxilina se conserva
-double DAB_ARTEFACTO = 0.10           // solo se usa si CONSERVAR_DAB_SIN_HEMATOXILINA = true
+boolean CONSERVAR_DAB_SIN_HEMATOXILINA = false
+double DAB_ARTEFACTO = 0.10
 boolean FILTRAR_NUCLEOS_BLANCOS = true
 double MARGEN_CONTRASTE_NUCLEO = 0.0
 
-// =====================================================================
 def imageData = getCurrentImageData()
 def server = imageData.getServer()
 def nombre = server.getMetadata().getName()
@@ -313,10 +137,6 @@ if (!fModelo.exists() || fModelo.length() < 1_000_000L) {
     return
 }
 
-// ---------------- v11.2: operaciones geometricas a prueba de errores de JTS ----------------
-// "side location conflict" / TopologyException: contornos de celulas con vertices casi
-// coincidentes o que se tocan a si mismos (pasa mas en imagenes reescaladas). Se repara la
-// geometria y se reintenta; si aun asi falla, se deja como estaba (la imagen NO se detiene).
 def geoReparar = { g ->
     if (g == null) return null
     try { if (g.isValid()) return g } catch (Throwable e) {}
@@ -339,7 +159,6 @@ def unionSegura = { List gs ->
 }
 int nUnionFallida = 0
 
-// ---------------- vectores de control ----------------
 def P = PRESETS[PRESET]
 def jsonStains = { String nom, List h, List d, List bg ->
     String.format(Locale.US, '{"Name" : "%s", "Stain 1" : "Hematoxylin", "Values 1" : "%.10f %.10f %.10f", ' +
@@ -351,14 +170,12 @@ setColorDeconvolutionStains(jsonStains('H-DAB ' + PRESET + ' control', P.h, P.d,
 imageData = getCurrentImageData(); server = imageData.getServer()
 def stainsControl = imageData.getColorDeconvolutionStains()
 
-// Calibracion sintetica 1 um/px si no hay (las areas quedan en px)
 def cal = server.getPixelCalibration()
 if (cal.getPixelWidthMicrons() == null || Double.isNaN(cal.getPixelWidthMicrons())) {
     setPixelSizeMicrons(1.0, 1.0)
     imageData = getCurrentImageData(); server = imageData.getServer(); cal = server.getPixelCalibration()
 }
 
-// ---------------- fondo del vidrio + vectores de DETECCION ----------------
 def reqEst = RegionRequest.createInstance(server.getPath(), EST_DOWNSAMPLE, 0, 0, server.getWidth(), server.getHeight())
 def imgEst = server.readRegion(reqEst)
 int[] px = imgEst.getRGB(0, 0, imgEst.getWidth(), imgEst.getHeight(), null, 0, imgEst.getWidth())
@@ -390,17 +207,13 @@ if (ESTIMAR_VECTORES) {
 }
 imageData.setColorDeconvolutionStains(stainsDet)
 
-// ---------------- anotacion temporal (NO toca tus anotaciones) ----------------
-// ---------------- limpieza: TODAS las detecciones fuera, anotaciones intactas ----------------
 int nAnotAntes = getAnnotationObjects().size()
 int nDetAntes = getDetectionObjects().size()
-// restos de una corrida interrumpida de este script (anotacion temporal)
 def restos = getAnnotationObjects().findAll { it.getName() == '__temporal_deteccion_v10__' }
 if (!restos.isEmpty()) removeObjects(restos, false)
-clearDetections()          // solo detecciones/celulas; no toca anotaciones
+clearDetections()
 println String.format('   Limpieza: -%d detecciones anteriores | anotaciones conservadas: %d',
         nDetAntes, getAnnotationObjects().size())
-// v11.1: copia de seguridad de TUS anotaciones (ROIs) para garantizar que no se pierdan
 def anotUsuario = new ArrayList(getAnnotationObjects())
 def restaurarAnotaciones = {
     def presentes = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap())
@@ -415,19 +228,16 @@ def restaurarAnotaciones = {
 def temporal = PathObjects.createAnnotationObject(
         qupath.lib.roi.ROIs.createRectangleROI(0, 0, server.getWidth(), server.getHeight(), getCurrentViewer()?.getImagePlane() ?: qupath.lib.regions.ImagePlane.getDefaultPlane()))
 temporal.setName('__temporal_deteccion_v10__')
-// directo bajo la raiz: asi tus anotaciones NO quedan como hijas de la temporal
-// (StarDist reemplaza los hijos de la anotacion en la que detecta)
 try { getCurrentHierarchy().addObjectBelowParent(getCurrentHierarchy().getRootObject(), temporal, false) }
 catch (Throwable e) { addObject(temporal) }
 def anotAdoptadas = temporal.getChildObjects().findAll { it.isAnnotation() }
-if (!anotAdoptadas.isEmpty()) {          // por si la version de QuPath las anido igual
+if (!anotAdoptadas.isEmpty()) {
     temporal.removeChildObjects(anotAdoptadas)
     getCurrentHierarchy().getRootObject().addChildObjects(anotAdoptadas)
 }
 boolean terminado = false
-try {   // ===== v11.1: todo lo que sigue protegido; ver bloque finally al final =====
+try {
 
-// ---------------- StarDist ----------------
 def construirStarDist = { double umbral ->
     def b = StarDist2D.builder(RUTA_MODELO)
             .threshold(umbral)
@@ -460,24 +270,23 @@ def redondearG = { g, double r ->
 def probDe = { c -> def v = c.getMeasurementList().get('Detection probability'); (v == null || Double.isNaN(v)) ? 1.0d : v }
 def rescatadas = new HashSet()
 def rescatadasDAB = new HashSet()
-def fusionN = [:]                 // celula -> numero de trozos que la formaron
+def fusionN = [:]
 def medianaArea = {
     def a = celulas.collect { it.getNucleusROI()?.getArea() ?: 0 }.sort()
     a.isEmpty() ? 50.0d : (double) a[(int) (a.size() / 2)]
 }
 
-// ---------------- segunda pasada: nucleos palidos grandes ----------------
 if (SEGUNDA_PASADA && !celulas.isEmpty()) {
     double medA = medianaArea()
     def arbol = new org.locationtech.jts.index.strtree.STRtree()
     celulas.each { c -> def g = c.getNucleusROI()?.getGeometry(); if (g != null) arbol.insert(g.getEnvelopeInternal(), [c, g]) }
     arbol.build()
     def sd2 = construirStarDist(PROB_UMBRAL_2)
-    sd2.detectObjects(imageData, [temporal])     // reemplaza los hijos de la temporal
+    sd2.detectObjects(imageData, [temporal])
     sd2.close()
     int nRes = 0, nReemp = 0, nTrozos = 0
     def quitar = new HashSet()
-    def aceptadas2 = []                          // geometrias ya aceptadas en ESTA pasada
+    def aceptadas2 = []
     def cand2 = temporal.getChildObjects().findAll { c ->
         c.isCell() && c.getNucleusROI() != null && c.getNucleusROI().getArea() >= AREA_MIN_REL_2 * medA
     }.sort { -probDe(it) }
@@ -497,7 +306,6 @@ if (SEGUNDA_PASADA && !celulas.isEmpty()) {
             if (inter >= 0.7 * par[1].getArea()) dentro << par
         }
         if (pisado / g.getArea() <= SOLAPE_MAX_2) { celulas << c; rescatadas.add(c); aceptadas2 << g; nRes++; continue }
-        // el nucleo palido ENTERO que la 1a pasada partio en trozos
         if (REEMPLAZAR_FRAGMENTOS && dentro.size() >= 2 && g.getArea() <= AREA_MAX_FUSION * medA) {
             double sol = g.getArea() / Math.max(g.convexHull().getArea(), 1e-9)
             double sumF = dentro.sum { it[1].getArea() }
@@ -515,7 +323,6 @@ if (SEGUNDA_PASADA && !celulas.isEmpty()) {
             PROB_UMBRAL_2, nRes, nReemp, nTrozos)
 }
 
-// ---------------- rescate DAB: celulas positivas con nucleo tapado ----------------
 if (RESCATE_DAB && !celulas.isEmpty()) {
     double medA = medianaArea()
     double DSd = 2.0
@@ -564,7 +371,6 @@ if (RESCATE_DAB && !celulas.isEmpty()) {
             RESCATE_DAB_UMBRAL, nDab, nCum)
 }
 
-// ---------------- v11: fusion de trozos de un mismo nucleo ----------------
 if (FUSIONAR_FRAGMENTOS && celulas.size() > 1) {
     double medA = medianaArea()
     double[][] invH = stainsControl.getMatrixInverse()
@@ -577,7 +383,6 @@ if (FUSIONAR_FRAGMENTOS && celulas.size() > 1) {
     def fabG = new org.locationtech.jts.geom.GeometryFactory()
     def cerrar = { geo -> try { return geo.buffer(CIERRE_FUSION_PX).buffer(-CIERRE_FUSION_PX) } catch (Exception e) { return geo } }
     def mediana = { List v -> if (v.isEmpty()) return Double.NaN; def s = v.sort(false); return s[(int) (s.size() / 2)] as double }
-    // hematoxilina (vectores de control) en los pixeles de una geometria
     def muestrear = { java.awt.image.BufferedImage im, int ox, int oy, geo, boolean borde ->
         def vals = []
         if (geo == null || geo.isEmpty()) return vals
@@ -594,7 +399,6 @@ if (FUSIONAR_FRAGMENTOS && celulas.size() > 1) {
         }
         return vals
     }
-    // 1 = la linea entre los trozos se tine como su interior (mismo nucleo); < 1 = linea clara (dos nucleos)
     def junta = { a, b, U ->
         try {
             def env = U.buffer(4.0d).getEnvelopeInternal()
@@ -681,7 +485,7 @@ if (FUSIONAR_FRAGMENTOS && celulas.size() > 1) {
     grupos.each { r, idx ->
         if (idx.size() < 2) return
         def U0 = unionSegura(idx.collect { geoms[it] })
-        if (U0 == null) { nUnionFallida++; return }      // no se pudo unir: se quedan los trozos originales
+        if (U0 == null) { nUnionFallida++; return }
         def U = cerrar(U0)
         if (!formaOk(U)) return
         def gCel = unionSegura(idx.collect { celulas[it].getROI().getGeometry() } + [U])
@@ -700,7 +504,6 @@ if (FUSIONAR_FRAGMENTOS && celulas.size() > 1) {
         println String.format('   (geometria: %d union(es) imposibles reparadas o saltadas; esos trozos quedan como estaban)', nUnionFallida)
 }
 
-// ---------------- cuerpo celular (expansion adaptativa) + filtro de detritos ----------------
 def plane = temporal.getROI().getImagePlane()
 def areasN = celulas.collect { it.getNucleusROI()?.getArea() ?: 0.0d }.findAll { it >= AREA_MIN_NUCLEO_PX }.sort()
 int nRef = Math.min(areasN.size(), Math.max(5, (int) (0.3 * areasN.size())))
@@ -741,7 +544,7 @@ celulas.each { c ->
     def gC = gN
     try {
         gC = redondear(gN.buffer(expansionDe(gN)), REDONDEO_PX).intersection(gE)
-        if (rescatadas.contains(c)) {   // su territorio viene de otra pasada: no invadir nucleos vecinos
+        if (rescatadas.contains(c)) {
             for (def par : arbolN.query(gC.getEnvelopeInternal())) if (par[0] != c) gC = gC.difference(par[1])
         }
         gC = gC.union(gN)
@@ -755,14 +558,13 @@ celulas.each { c ->
         nueva.setPathClass(qupath.lib.objects.classes.PathClass.fromString('Fusionada'))
     nuevas << nueva
 }
-temporal.clearChildObjects()       // celulas crudas de StarDist (tus anotaciones nunca son hijas de la temporal)
-removeObject(temporal, false)      // quita la temporal
+temporal.clearChildObjects()
+removeObject(temporal, false)
 restaurarAnotaciones()
 addObjects(nuevas)
 celulas = getCellObjects()
 println '   Filtro detritos: -' + nDet + ' -> ' + celulas.size()
 
-// ---------------- MEDIR con los vectores de CONTROL ----------------
 imageData.setColorDeconvolutionStains(stainsControl)
 def sDec = new TransformedServerBuilder(server).deconvolveStains(stainsControl).build()
 def meas = [ObjectMeasurements.Measurements.MEAN, ObjectMeasurements.Measurements.STD_DEV,
@@ -788,13 +590,10 @@ def leer = { obj, List nombres ->
     return Double.NaN
 }
 
-// ---------------- v11.1: SOLO celulas con HEMATOXILINA en el nucleo ----------------
 if (EXIGIR_HEMATOXILINA && !celulas.isEmpty()) {
     def hv = celulas.collect { leer(it, ['Nucleus: Hematoxylin: Mean', 'Nucleus: Hematoxylin OD mean']) }.findAll { !Double.isNaN(it) }.sort()
     double medH = hv.isEmpty() ? 0.0d : hv[(int) (hv.size() / 2)]
     double H_THR = Math.max(medH * FRACCION_HEMATOX_MIN, ABS_HEMATOX_MIN)
-    // fraccion de pixeles de cada nucleo con hematoxilina >= H_THR (vectores de CONTROL).
-    // Una sola lectura de la imagen + una imagen de etiquetas (un color por nucleo).
     double DSh = Math.max(1.0d, Math.ceil(Math.sqrt(server.getWidth() * (double) server.getHeight() / 25.0e6)))
     def reqH = RegionRequest.createInstance(server.getPath(), DSh, 0, 0, server.getWidth(), server.getHeight())
     def imH = server.readRegion(reqH)
@@ -840,7 +639,7 @@ if (EXIGIR_HEMATOXILINA && !celulas.isEmpty()) {
         double fr = nTot[i + 1] > 0 ? nCon[i + 1] / (double) nTot[i + 1] : Double.NaN
         c.getMeasurementList().put('Hematoxilina: fraccion del nucleo', fr)
         boolean okMedia = !Double.isNaN(hN) && hN >= H_THR
-        boolean okFrac = Double.isNaN(fr) || fr >= FRACCION_PIXELES_H_MIN   // NaN = nucleo sin pixeles a esta escala: decide la media
+        boolean okFrac = Double.isNaN(fr) || fr >= FRACCION_PIXELES_H_MIN
         boolean okContr = !EXIGIR_CONTRASTE_H || Double.isNaN(hC) || Double.isNaN(hN) || hN >= hC + CONTRASTE_H_MIN
         if (okMedia && okFrac && okContr) continue
         if (CONSERVAR_DAB_SIN_HEMATOXILINA) {
@@ -860,22 +659,18 @@ if (EXIGIR_HEMATOXILINA && !celulas.isEmpty()) {
             celulas.size(), H_THR, DSh)
 }
 
-// ---------------- filtro de "nucleos" vacios por contraste local ----------------
 if (FILTRAR_NUCLEOS_BLANCOS) {
     double DS = 2.0
     def req2 = RegionRequest.createInstance(server.getPath(), DS, 0, 0, server.getWidth(), server.getHeight())
     def im2 = server.readRegion(req2)
     int w = im2.getWidth(), h = im2.getHeight()
     int[] rgb = im2.getRGB(0, 0, w, h, null, 0, w)
-    // Mascara de TODOS los nucleos (a la misma escala DS): el entorno de cada
-    // nucleo se mide SOLO con pixeles que no son nucleo (citoplasma/matriz).
     def mImg = new java.awt.image.BufferedImage(w, h, java.awt.image.BufferedImage.TYPE_BYTE_GRAY)
     def g2d = mImg.createGraphics()
     g2d.scale(1.0d / DS, 1.0d / DS); g2d.setColor(java.awt.Color.WHITE)
     celulas.each { c -> def r = c.getNucleusROI(); if (r != null) g2d.fill(r.getShape()) }
     g2d.dispose()
     byte[] mk = ((java.awt.image.DataBufferByte) mImg.getRaster().getDataBuffer()).getData()
-    // 4 imagenes integrales: oscuridad y cuenta, dentro y fuera de nucleos
     int W1 = w + 1
     double[] iDn = new double[W1 * (h + 1)], iCn = new double[W1 * (h + 1)]
     double[] iDu = new double[W1 * (h + 1)], iCu = new double[W1 * (h + 1)]
@@ -904,7 +699,7 @@ if (FILTRAR_NUCLEOS_BLANCOS) {
         if (cN < 1) return true
         double nS = caja(iDn, nx0, ny0, nx1, ny1) / cN
         double cU = caja(iCu, nx0 - mw, ny0 - mh, nx1 + mw, ny1 + mh)
-        if (cU < 4) return false          // nucleo totalmente rodeado de nucleos (nido compacto): se conserva
+        if (cU < 4) return false
         double eS = caja(iDu, nx0 - mw, ny0 - mh, nx1 + mw, ny1 + mh) / cU
         return (nS - eS) < MARGEN_CONTRASTE_NUCLEO
     }
@@ -912,14 +707,6 @@ if (FILTRAR_NUCLEOS_BLANCOS) {
     println '   Filtro nucleos vacios (contraste): -' + fuera2.size() + ' -> ' + celulas.size()
 }
 
-// ---------------- MV12.3: HEMATOXILINA DEL MODELO en 3 espacios ----------------
-// La DAB (positividad, 06) se queda SIEMPRE medida con TUS vectores de control. Para el modelo se
-// guarda la hematoxilina medida de 3 formas (el 04m elige la que mas se parece a CD16):
-//   'Nucleus: Hematoxylin (control): Mean' -> tus vectores de control del PRESET
-//   'Nucleus: Hematoxylin (imagen): Mean'  -> los vectores estimados en ESTA imagen (los de detectar)
-//   'Nucleus: Hematoxylin (CD16): Mean'    -> vector H de CD16 + DAB de esta imagen
-// y 'Nucleus: Hematoxylin: Mean' (la que lee el 02) = la de VECTORES_RASGOS.
-// 'Hematoxilina: espacio' = 0 control, 1 CD16, 2 imagen.
 celulas = vivas()
 def jsonH = { String nomH, List h, List d, List bg ->
     String.format(Locale.US, '{"Name" : "rasgos", "Stain 1" : "%s", "Values 1" : "%.10f %.10f %.10f", ' +
@@ -955,14 +742,13 @@ if (nAnotDespues != nAnotAntes - restos.size())
     println "   AVISO: el numero de anotaciones cambio (${nAnotAntes - restos.size()} -> ${nAnotDespues}). Revisa tus ROIs."
 else
     println "   Tus anotaciones / ROIs: ${nAnotDespues} antes y ${nAnotDespues} despues (ninguna borrada)"
-resolveHierarchy()   // las celulas quedan dentro de tus anotaciones Tumor/Stroma
+resolveHierarchy()
 fireHierarchyUpdate()
 println String.format('   LISTO: %d celulas en %.1f s (vectores de medicion: %s, tipo %s)%s',
         celulas.size(), (System.currentTimeMillis() - tIni) / 1000.0, PRESET, TIPO,
         MODO_DIAGNOSTICO ? ' | MODO_DIAGNOSTICO: las descartadas siguen en la imagen con clase Descartada:*' : '')
 terminado = true
 } finally {
-    // v11.1: pase lo que pase (incluso un error a medio camino), tus ROIs se quedan
     try {
         if (!terminado) {
             def hier = getCurrentHierarchy()

@@ -1,28 +1,3 @@
-# -*- coding: utf-8 -*-
-"""
-02_construir_features.py   (MV12.2 - contexto espacial + infiltrantes + resumen ligero para perfiles)
-=====================================================
-Lee los CSV exportados por 01_qupath_extraer_celulas.groovy (uno por imagen),
-homologa los nombres de medidas (Watershed o StarDist), construye las
-features v10 POR IMAGEN y guarda la tabla maestra.
-
-Familias de features (ver ts_common.py):
-  c_*  celula relativa a la poblacion de referencia (A_ref, d_ref, H_ref)
-  v_*  vecindario multiescala gaussiano (1.5/3/6/12 d_ref) + orden nematico
-  r_*  contraste celula - vecindario
-  k_*  distancias a k vecinos
-  a_*  arquitectura de nido (grafo de nucleos grandes, cobertura angular)
-  px_* contexto de pixel (si 01 exporto <imagen>__contexto_ds<D>.png)
-DAB nunca es feature (solo se conserva 'dab_media' para el ajuste post-modelo).
-
-MV12.2: al final escribe tambien resumen_para_perfil.zip (lo que antes hacia el 02a, sin DAB,
-unos MB). El 04 lo vuelve a escribir agregando la clase de cada celula y los descriptores del perfil.
-
-Uso:
-    python 02_construir_features.py --entrada ./export_celulas
-    (la imagen de contexto se busca en ./export_celulas/contexto)
-"""
-
 import argparse
 import csv
 import glob
@@ -32,23 +7,17 @@ import os
 import re
 import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import entorno_mv13  # noqa: E402  mismas versiones de paquetes que el modelo en todas las PCs
+import entorno_mv13
 entorno_mv13.preparar()
 
 import pandas as pd
 
 import ts_common as tc
 
-# =====================================================================================
-# NUCLEOS DEL PROCESADOR (lo decides tu). Mas nucleos = mas rapido y EL MISMO resultado.
-NUCLEOS = 18                  # <-- escribe aqui cuantos nucleos usar (si tu PC tiene menos, usa los que tenga)
-# =====================================================================================
+NUCLEOS = 18
 
 
 def _reparar_comas(ruta: str, sep: str):
-    """MV13_5P: si el nombre de la imagen trae comas ("A2, CD161.jpg") el 01 lo escribe sin comillas y las
-    filas quedan con MAS campos que la cabecera: pandas toma la 1a columna como indice y todo se corre
-    (el id de todas las celulas queda igual a "A2"). Aqui se vuelve a unir el nombre. None si no hace falta."""
     with open(ruta, encoding="utf-8", newline="") as fh:
         r = csv.reader(fh, delimiter=sep)
         cab = next(r, None)
@@ -69,8 +38,6 @@ def _reparar_comas(ruta: str, sep: str):
 
 
 def _nombres_proyecto(carpeta_export: str):
-    """Nombres de las imagenes del proyecto de QuPath donde esta export_celulas (como los escribe el 01).
-    None si no hay project.qpproj junto a la carpeta."""
     ruta = os.path.join(os.path.dirname(os.path.abspath(carpeta_export)), "project.qpproj")
     try:
         with open(ruta, encoding="utf-8") as fh:
@@ -92,7 +59,6 @@ def _leer_archivo(ruta: str) -> pd.DataFrame:
     if "imagen" not in df.columns:
         df["imagen"] = os.path.splitext(os.path.basename(ruta))[0]
     df["imagen"] = df["imagen"].astype(str)
-    # etiquetas vacias -> NaN (no "")
     if "label" in df.columns:
         df["label"] = df["label"].astype(str).str.strip()
         df["label"] = df["label"].where(df["label"].isin(tc.ETIQUETAS_VALIDAS))
@@ -141,7 +107,6 @@ def main():
     archivos = [a for a in archivos if tc._es_csv_export(a)]
     if not archivos:
         sys.exit(f"[02] No hay CSV de export en {args.entrada}")
-    # MV13_5P: exports de imagenes que YA NO estan en el proyecto (renombradas o quitadas) -> se saltan
     if not args.incluir_fuera_del_proyecto:
         en_proy = _nombres_proyecto(args.entrada)
         if en_proy:
@@ -165,7 +130,6 @@ def main():
     print(f"[02] Celulas: {len(df):,} | imagenes: {df['imagen'].nunique()} | "
           f"pacientes: {df['paciente'].nunique()}")
 
-    # DAB solo para el ajuste post-modelo (normalizado por imagen)
     df, col_dab = tc.detectar_columna_dab(df)
     if col_dab:
         df = tc.normalizar_por_imagen(df, [col_dab])
@@ -203,7 +167,7 @@ def main():
           f"{df.loc[df['label'].notna(), 'paciente'].nunique()} paciente(s)")
     if df.loc[df['label'].notna(), 'paciente'].nunique() < 3:
         print("[02] AVISO: anota al menos 3 pacientes distintos para poder validar y usar la etapa 2.")
-    if not args.sin_resumen:          # MV12.2: lo que antes hacia el 02a (el 04 lo completa con la clase)
+    if not args.sin_resumen:
         try:
             base = os.path.dirname(os.path.abspath(args.salida))
             perf = next((c for c in (os.path.join(base, "perfiles_imagen.csv"),
